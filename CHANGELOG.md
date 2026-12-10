@@ -4,6 +4,37 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.5.5] — 2026-12-10
+
+### Changed
+
+- **Toolchain `6.6.2` → `6.7.18`.** `cyrius lib sync --full` re-vendored the 6.7.18 stdlib snapshot (the
+  twelve `./lib/ shadows version-pinned` warnings are gone). As a stdlib-only project, the repo gained its
+  first `cyrius.lock` on the next `cyrius deps` (cyrius 6.6.9 behaviour). No source change was needed:
+  there is no `!` operator anywhere in `src/`, `tests/`, `fuzz/` or `docs/examples/` (6.7.3 made a lone
+  `!` real), no newly reserved word (`trait`, `const`, `true` / `false`, `do`, `dyn`; the `fncall2` in
+  `src/lsp_client.cyr` is a call, and 6.6.20 reserves only definitions of that name), no narrow typed
+  pointer (6.7.8), no struct (6.7.10) and no `f32` (6.7.6). The agnos-only fns in `src/subprocess.cyr`
+  sit in `#ifdef` / `#ifndef` arms, so 6.6.20's "a redefined fn binds to its last definition" does not
+  reach them.
+- **`dist/cyim-lsp.cyr` regenerated** (`cyrius distlib --all`; `distlib --check` called the 6.6.2 bundle
+  stale). The bundle gains the compile-verified `# Requires` include block that cyrius 6.6.18 added;
+  every module body is byte-identical. The `dist/cyim-lsp.deps` sidecar is now derived by compiling the
+  bundle on six targets, not copied from `[deps] stdlib`: it goes from ten leaves (`syscalls`, `alloc`,
+  `fmt`, `io`, `string`, `str`, `vec`, `args`, `assert`, `process`) to six (`string`, `alloc`,
+  `syscalls`, `vec`, `fnptr`, `io`). A consumer that got `fmt`, `str`, `args`, `assert` or `process`
+  only through this sidecar must declare them itself; `fnptr` is new to the list.
+- **Checks, 6.6.2 → 6.7.18:** host and `--agnos` builds of `src/main.cyr` OK → OK, and the banner prints
+  the same three lines; bare `cyrius test` 6 suites / 213 assertions → 7 suites / 216, all passing (since
+  6.6.17 it also runs the `[build].test` entry `src/test.cyr`, whose 3 assertions the baseline ran
+  separately); CI's per-file loop gives identical counts for every file (2, 24, 47, 48, 68, 24 and 3);
+  `cyrius fuzz` 2 passed → 2 passed; `cyrius lint` on `src/*.cyr` 0 warnings → 0. The binaries are
+  larger (110,472 → 148,872 bytes host, 106,288 → 153,288 agnos) because the 6.7.18 stdlib modules carry
+  more code.
+- **Still red, unchanged by the move:** `tests/cyim-lsp.bcyr` does not build at 6.6.2 or 6.7.18. It calls
+  `bench(name, &fn, n)`, which no stdlib release defines (`lib/bench.cyr` has `bench_new` /
+  `bench_batch_start` / …), and `bench` is not a declared stdlib leaf. CI does not build it.
+
 ## [1.5.4] - 2026-09-11
 
 ### Changed
