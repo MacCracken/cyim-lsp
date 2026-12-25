@@ -282,10 +282,22 @@ fn _lsp_doc_build_did_save_params(uri) {
 # Spawn cyrius-lsp on first interaction. Idempotent — returns 0
 # if already running. Uses `/usr/bin/env cyrius-lsp` so PATH
 # lookup happens.
+#
+# Consumers call this on every edit. A server that would not start
+# is not tried again from here: every try forks, and one that gives
+# no answer holds the editor for as long as the handshake waits.
+# `lsp_client_start*` (cyim's `:lsp-restart`) still tries, and once
+# that has started one, this function starts a server again when it
+# is needed.
 
 fn lsp_doc_lazy_start() {
     if (lsp_client_running() != 0) { return 0; }
-    return lsp_client_start_default();
+    if (_lsp_lazy_failed == 1) { return 0 - 1; }
+    if (lsp_client_start_default() != 0) {
+        _lsp_lazy_failed = 1;
+        return 0 - 1;
+    }
+    return 0;
 }
 
 # === Public senders ===
@@ -379,10 +391,10 @@ fn _lsp_nav_build_params(uri, line, character) {
 # cstring on success, 0 on failure (no server, timeout, malformed
 # response). *body_len_out gets the body byte length.
 #
-# max_iters = 5000 polling cycles. With ~1µs per non-blocking
-# sys_read on an empty pipe that's ~5ms wall-clock — enough for
-# cyrius-lsp on small files. Larger files may need a higher cap;
-# consumer glue can tune by calling _lsp_request_sync directly.
+# It waits up to 5 seconds, by the clock. cyrius-lsp compiles after a didOpen or a
+# didChange and answers nothing until it is done, which takes seconds
+# on a large project; a request sent right behind an edit needs that
+# long.
 
 fn lsp_nav_request_sync(uri, line, character, method, body_len_out) {
     if (uri == 0) { return 0; }

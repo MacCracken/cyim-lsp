@@ -9,33 +9,75 @@ it consumes cyim's plugin ABI (frozen at cyim 1.3.6 / [ADR 0004](https://github.
 and spawns [`cyrius-lsp`](https://github.com/MacCracken/cyrius/blob/main/programs/cyrius-lsp.cyr)
 as a subprocess, framing JSON-RPC 2.0 over pipes.
 
-The milestone numbering below pairs cyim-lsp versions with the
-cyim release that picks them up. cyim's v1.4.0 lands when
-cyim-lsp ships **enough working LSP behaviour to be useful** —
-target: v0.5.0 (publishDiagnostics surfaced through cyim's
-diagnostic_provider hook).
+1.0.0 shipped on 2026-05-06. What is still open is in the next
+section; the milestones behind it are the record of how 1.0 was
+built.
 
-## v1.0 criteria
+## Open
 
-- [ ] All six cyim plugin hooks have real implementations (no stubs)
-- [ ] JSON-RPC framing handles all message shapes the LSP spec
+- **`textDocument/didClose`** waits for cyim. Its plugin ABI has no
+  hook for a buffer that goes away (cyim 1.13.2), so a document stays
+  open for the server until the editor ends.
+- **Completion and hover** wait for cyim: both need a popup, and it has
+  only the list at the bottom of the screen (`plugin_list_display`).
+- **Workspace operations** (`workspace/symbol` and others) wait for a
+  multi-buffer workspace in cyim.
+- **A language server on agnos.** The capability gate in
+  `src/subprocess.cyr` refuses to start one. The first half of its
+  reason is gone: the stdlib has had `sys_fork`, `sys_pipe`,
+  `sys_exec_redirect` and `sys_spawn_argv` for agnos since before cyrius
+  6.7.18. What is missing is a `cyrius-lsp` built for agnos, a way to find
+  it (there is no `/usr/bin/env`), and a wait with a time limit on a pipe,
+  which the stdlib's `fd_wait_ready` refuses there before cyrius 6.8.1.
+- **Documents after a restart.** `:lsp-restart` starts a new server that
+  has seen no `didOpen`; the client goes on with `didChange` for the
+  documents it had opened. cyrius-lsp takes that (tried with 6.7.18 and
+  6.7.24). A server that insists on `didOpen` first would not.
+- **`\uXXXX` in diagnostics** shows as `?`. cyrius-lsp sends none.
+- **A document for a server that has stopped reading.** Requests, the start and
+  the stop have limits since 1.5.6. `didOpen`, `didChange` and `didSave` have
+  none: once the pipe is full (64 KB as a rule), the next edit waits until the
+  server reads again. A limit needs a decision first: a message that was written
+  in part cannot be taken back, so giving up on it means ending the server, and
+  cyrius-lsp reads nothing while it compiles.
+- **A stop while cyrius-lsp compiles.** It reads nothing then, so since 1.5.6 it is
+  sent a SIGTERM after 1 second, and the temporary files of that compile stay behind
+  (1.35 MB for cyim's `src/main.cyr`). Removing them is up to cyrius-lsp and the
+  `cyrius check` that it starts. A longer limit here would hold the editor for as
+  long at every restart of a server that hangs.
+- **Answers in another notation.** The client knows an answer by the first `"id":`
+  in it, with the number directly behind it. A blank there, or another `"id":` in
+  front of the answer's own, hides it; since 1.5.6 that also goes for the answer to
+  `initialize`, so such a server does not start. cyrius-lsp writes neither. The
+  place is `_lsp_response_handler`; the diagnostics walker does not take blanks
+  either.
+- **Incremental `didChange`.** The whole text goes out on every edit. The
+  escape of 10,000 bytes takes 0.12 ms (`cyrius bench`), so nothing asks
+  for it yet.
+- **Folding into the cyrius stdlib** waits for a second consumer (see
+  v1.0.0 below); cyim is the only one.
+
+## v1.0 criteria — met with 1.0.0, except where noted
+
+- [x] All six cyim plugin hooks have real implementations (no stubs);
+      `gd` / `gr` since 1.1.0
+- [x] JSON-RPC framing handles all message shapes the LSP spec
       requires for the supported feature set (initialize, didOpen,
-      didSave, didChange, didClose, publishDiagnostics, definition,
-      references)
-- [ ] Subprocess lifecycle managed: spawn, healthy `initialize`
+      didSave, didChange, publishDiagnostics, definition,
+      references). Frames of more than 16 KB, and frames that arrive in
+      pieces, only since 1.5.6. `didClose` is not sent, see § Open
+- [x] Subprocess lifecycle managed: spawn, healthy `initialize`
       handshake, cleanup on cyim exit, restart on crash via
-      `:lsp-restart`
-- [ ] Per-buffer diagnostic state correctly reflects server pushes
-      (publishDiagnostics) — clears on close, replaces on
-      republish, survives buffer switches
-- [ ] Test coverage: every public function has a `.tcyr` case;
-      JSON-RPC framing covered by a fuzz harness
-- [ ] At least one downstream consumer green (cyim 1.4.x using
-      cyim-lsp without manual intervention)
-- [ ] CHANGELOG complete from v0.1.0 onward
-- [ ] Security audit pass (`docs/audit/YYYY-MM-DD-audit.md`) —
-      LSP server input validation, subprocess argv hygiene,
-      JSON-RPC parser bounds checking
+      `:lsp-restart`. The server starts only since 1.5.3
+- [x] Per-buffer diagnostic state correctly reflects server pushes
+      (publishDiagnostics) — replaces on republish, survives buffer
+      switches. Clearing on close waits for `didClose`, see § Open
+- [x] Test coverage: every public function has a `.tcyr` case (since
+      1.5.6); JSON-RPC framing covered by a fuzz harness
+- [x] At least one downstream consumer green (cyim)
+- [x] CHANGELOG complete from v0.1.0 onward
+- [x] Security audit pass
+      ([`2026-05-06`](../audit/2026-05-06-audit.md))
 
 ## Milestones
 
@@ -82,8 +124,10 @@ diagnostic_provider hook).
   `lsp_client_stop()` runs `shutdown` request + response + `exit`
   notification + `sys_waitpid` reap.
 - `_lsp_recv_frame` — accumulating frame reader on top of
-  `jsonrpc_parse_frame` + `lsp_proc_recv`. 8 KB cap.
-- Verified end-to-end against `/home/macro/.cyrius/bin/cyrius-lsp`:
+  `jsonrpc_parse_frame` + `lsp_proc_recv`. 8 KB cap. (Gone since 1.5.6:
+  the handshake reads into the client's one receive buffer like everything
+  else.)
+- Verified end-to-end against `~/.cyrius/bin/cyrius-lsp`:
   initialize / initialized / shutdown / exit all clean.
 - Tests: `tests/subprocess.tcyr` (15 assertions via `/bin/cat`
   mock — fork + dup2 + pipe orientation + send/recv + close
@@ -209,13 +253,12 @@ follow-up. The original M5 navigation lands at v0.6.0 below.)
 - 38 new test assertions in tests/lsp_position.tcyr.
 
 **Deviations from original M5 plan**:
-- **Ex-commands instead of `gd` / `gr`**. cyim's plugin-prefix-
-  keymap ABI isn't wired; cyim 1.4.x adds it, then cyim-lsp
-  v0.6.x can register the keymaps in addition to ex-commands.
-- **Cross-file jumps deferred**. Same-file only at v0.6.0; needs
-  cyim's `buf_load_file`-from-plugin-context ABI.
-- **References as count, not list**. Quickfix list deferred to
-  v0.6.x once cyim has list-display ABI.
+- **Ex-commands instead of `gd` / `gr`**, which came with 1.1.0 on
+  cyim 1.4.2's `plugin_register_normal_prefix_key`.
+- **Same-file jumps only.** Cross-file jumps came with 1.1.0 on cyim
+  1.4.2's `plugin_buf_load_file`.
+- **References as count, not list.** The list came with 1.2.0 on cyim
+  1.5.0's `plugin_list_display`.
 
 ### M6 — Closeout (v0.7.0)
 
@@ -225,7 +268,8 @@ follow-up. The original M5 navigation lands at v0.6.0 below.)
   across handlers
 - Dead-code audit
 - Performance pass — message-throughput bench (synthetic
-  publishDiagnostics flood)
+  publishDiagnostics flood). The benchmark file never built until 1.5.6;
+  `cyrius bench` measures it since
 - Security audit (`docs/audit/YYYY-MM-DD-audit.md`):
   subprocess argv hygiene, JSON-RPC parser bounds, server
   input validation (assume hostile server messages — never
@@ -294,8 +338,16 @@ land here; post-fold extensions land in the vendored copy.
 | 1.6.3 | **v1.3.0** | Toolchain pin bump cyrius 5.9.16 → 5.10.10 (no source change) |
 | 1.6.5 | **v1.4.0** | `lsp_ref_preview(uri, line, max_chars)` — source-line previews in `:lsp-find-refs`; closes the "reference previews" carry-over from cyim 1.5.x deferred polish |
 | 1.6.7 | **v1.5.0** | Open-in-split ex-commands (`:lsp-find-refs-split` / `:lsp-find-refs-vsplit`); consumer-side activation against cyim 1.6.6's `plugin_buf_load_file_split` ABI; `[lib]` source unchanged, distfile banner-only |
+| 1.9.1 | **v1.5.3** | The server starts |
+| 1.11.1 | **v1.5.4** | Toolchain pin cyrius 6.6.2 |
+| 1.13.2 | **v1.5.5** | Toolchain pin cyrius 6.7.18 |
 
 ## Last updated
+
+2026-12-24 — **v1.5.6**. The list of what is open, the v1.0 criteria and
+the notes on the reference list, `gd` / `gr` and cross-file jumps brought up
+to date. Releases since 1.5.0 are in [`state.md`](state.md) and the
+[`CHANGELOG`](../../CHANGELOG.md).
 
 2026-05-09 — **v1.5.0 shipped**. Open-in-split ex-commands
 (`:lsp-find-refs-split` / `:lsp-find-refs-vsplit`) consume cyim

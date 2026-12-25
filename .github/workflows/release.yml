@@ -33,7 +33,7 @@ jobs:
 
       - name: Verify dist/cyim-lsp.cyr exists at tagged commit
         # Sandhi-pattern: cyim consumes cyim-lsp via cyrius.cyml
-        # `[plugins.cyim-lsp] modules = ["dist/cyim-lsp.cyr"]`. The
+        # `[deps.cyim-lsp] modules = ["dist/cyim-lsp.cyr"]`. The
         # primary release artifact is the **git-committed** distfile
         # at the tagged commit, not an action-generated upload.
         # If the committer forgot `cyrius distlib` before tagging,
@@ -61,8 +61,11 @@ jobs:
           # `|| true` masked a 404'd release asset as a silent no-op.
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Download first, then run: in `curl ... | sh` a failed download leaves
+          # the shell an empty script, which succeeds.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Verify dist/cyim-lsp.cyr is in sync with src/

@@ -1,8 +1,7 @@
 # test.cyr — cyim-lsp test entry (compiled by `cyrius test`)
 #
-# v0.1.0: smoke that the standalone library helpers compile and
-# return their stub values. Real protocol tests land at v0.2.0+
-# alongside the JSON-RPC implementation.
+# Smoke: the helpers compile and answer before any server is started.
+# The protocol is tested in tests/*.tcyr.
 
 # Include order mirrors `[lib].modules` in cyrius.cyml — single-pass compiler,
 # so each module may only reference symbols defined earlier. `lsp_client.cyr`
@@ -39,7 +38,7 @@ fn main() {
     test_group("lsp_client_running starts at 0 (no subprocess)");
     assert_eq(lsp_client_running(), 0, "no pid attached");
 
-    test_group("lsp_client_describe returns the v0.1.0 stub string");
+    test_group("lsp_client_describe answers without a server");
     var d = lsp_client_describe();
     assert_neq(d, 0, "describe non-null");
 

@@ -4,6 +4,141 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.5.6] — 2026-12-24
+
+Against a real `cyrius-lsp` the client lost answers. In cyim 1.13.2,
+`:lsp-find-refs` and `:lsp-goto-def` on a file with 300 calls ended in "no response
+from server"; the same cyim built with this bundle shows the list and jumps.
+Starting a server, asking it and stopping it now end after a fixed time, also when
+the server hangs. No public function changed its name, its arguments or what its
+return values mean; `lsp_client_start` refuses some servers that it took before (see
+Changed). "Before" below is the released 1.5.5.
+
+### Fixed
+
+- **A frame that arrives in two pieces is no longer lost.** `_lsp_drain_frames`
+  started every call with an empty buffer and threw away what it had read of a
+  frame when the rest was not there yet. `cyrius-lsp` writes the header and the
+  body apart, so this happened by chance. The client now keeps those bytes.
+- **A frame of more than 16 KB comes through.** It never did, because the buffer
+  held 16 KB (8 KB during the handshakes), so `:lsp-find-refs` on a common
+  function always ended without a result. One of cyim's own symbols has an answer
+  of 33,657 bytes. The buffer now grows as a frame needs it, up to 32 MiB; the
+  parser still refuses a body of more than 16 MiB.
+- **Text that is no frame does not cost the frame behind it.** When a line that the
+  server printed to its stdout came in one read with the frame behind it, the
+  client dropped both. It now goes on at the next `Content-Length: `.
+- **A request waits for its answer.** `lsp_nav_request_sync` looked 5000 times at
+  an empty pipe and gave up, after 7 to 11 ms in five measured runs. A server
+  that is still compiling the document answers later than that. It now waits up to
+  5 seconds by the clock, whatever else the server sends meanwhile and also when
+  the server does not read, and stops at once when the server closes its end.
+- **Waiting costs no memory.** Every look took 16 KB from the heap for good: a
+  request without an answer took 82 MB, fifty definition requests to a real
+  server between 649 MB and 1,030 MB in three runs, in which 39 to 44 of the fifty
+  were answered. The same fifty now take 33 KB, and all are answered.
+  `lsp_ref_preview` took 1 MiB for each reference in the list and now reads all
+  of them through one buffer.
+- **A write to a server that is gone raises no SIGPIPE.** `lsp_proc_send` now
+  answers -EPIPE on Linux. The default action of the signal ends the process, so a
+  consumer that does nothing about it ended at its first write to a dead server.
+  cyim has blocked SIGPIPE itself since 1.11.0 and was not affected. The caller's
+  signal mask is as it was afterwards, and a caller that blocks SIGPIPE itself
+  still finds the signal waiting. If the process has no file descriptor left at
+  that moment, SIGPIPE stays blocked.
+- **Starting and stopping a server end after a fixed time.** The client waited
+  without a limit for the answer to `initialize`, and for the process to end when it
+  stopped a server. It looked only once for the answer to `shutdown`, with a read
+  that does not wait, so against `cyrius-lsp` that handshake failed in each of three
+  runs and `exit` was not sent. The `initialize` handshake now has 10 seconds. A
+  stop gives the server 1 second to answer `shutdown` and 1 second to exit after
+  that, then sends SIGTERM and, 1 second later, SIGKILL. A server that gave no
+  answer gets the SIGTERM at once. What still has no limit is the write of a
+  document: once the pipe to a server that has stopped reading is full, the next
+  edit waits for it, as before.
+- **The server starts with a clean signal state.** It inherited the editor's
+  blocked signals, and an ignored SIGPIPE. The child now empties its signal mask
+  and sets SIGPIPE to its default before exec. cyim had asked for this.
+- **An edit does not start a server again that would not start.**
+  `lsp_doc_lazy_start` forked once per edit; cyim counted ten for ten edits. After
+  a failed start it answers -1 until a server has been started by
+  `lsp_client_start` or `lsp_client_start_default`, which is what `:lsp-restart`
+  does. cyim had asked for this too.
+- **The server gets the whole environment.** What came after the first 64 KB of it
+  was cut off.
+- **What the client keeps does not live in the caller's allocator scope.** The
+  process handle, the receive buffer, the document table and the diagnostics come
+  from the default heap when the caller has pushed a scope (`alloc_push`) of its
+  own. `lsp_state_create` copies the URI it is given.
+- `cyrius bench` works. `tests/cyim-lsp.bcyr` had called a `bench()` that no
+  stdlib release has.
+
+### Changed
+
+- **Toolchain `6.7.18` → `6.7.24`.** `cyrius lib sync --full` re-vendored the
+  stdlib. Nine files that 6.7.24 does not ship and nothing here includes are gone
+  from `lib/`: `agnosys`, `base64`, `bigint`, `csv`, `cyml`, `linalg`, `matrix`,
+  `toml` and `u128`.
+- **`lsp_client_start` needs the answer to its own `initialize`.** 1.5.5 took the
+  first frame from the server for it, whatever that was. The handshake now looks for
+  the id of its request, as the requests for definitions and references always have:
+  the text `"id":` with the number directly behind it, and only the first `"id":` in
+  the message counts. A server that writes a blank there is refused after the 10
+  seconds, with -1; 1.5.5 started it and then read neither its diagnostics nor its
+  answers. A server that puts another `"id":` in front of its own, inside `result`
+  for example, is refused too, and 1.5.5 worked with that one. `cyrius-lsp` writes
+  neither.
+- **A stop does not wait for a compile any more.** `cyrius-lsp` reads nothing while
+  it compiles. When a stop, `:lsp-restart` right after an edit for example, comes
+  more than 1 second before the compile is done, the server counts as one that gave
+  no answer and gets the SIGTERM. The `cyrius check` that it had started runs on
+  without it, and what the two have written to `$TMPDIR` or `/tmp` stays there:
+  1.35 MB for cyim's `src/main.cyr`, 104 KB for its `lib/darshana.cyr`. 1.5.5 waited
+  for the compile, 1.0 to 2.8 seconds in six runs, and nothing was left.
+- **A consumer needs cyrius 6.7.22 or later**, for `sys_clock_monotonic_ns`
+  (`alloc_push`, `alloc_pop` and `memmove` came with 6.7.19). With 6.7.18, cyim's
+  present pin, its build stops at those four names. cyim builds with this bundle,
+  for Linux and for agnos, on 6.7.22 and on 6.7.24.
+- The bundle names no system call by its number any more. `lsp_proc_set_nonblock`
+  uses the stdlib's `fd_set_nonblocking` and the environment comes from
+  `env_block`, one definition each for all targets.
+- `args` is no longer in `[deps].stdlib`; `io` brings its agnos part along since
+  cyrius 6.6.6. The bundle's own list, `dist/cyim-lsp.deps`, names the same six
+  leaves as before.
+- Sizes, before → now: the driver 148,872 → 133,784 bytes, for agnos
+  153,288 → 142,040, for aarch64 202,040 → 199,320.
+- Speed, best of five alternating runs against 1.5.5 on cyrius 6.7.18, on a busy
+  machine. In processor time: a frame header parsed in 82 ns (129 before), a frame
+  of ten diagnostics stored in 79 µs (106), 10,000 bytes escaped in 140 µs (199).
+  By the clock: a frame through a pipe to `cat` and back in 81 µs (97).
+- The workflows download the toolchain's installer to a file and then run it. In
+  `curl | sh` a failed download left the shell an empty script, which succeeds.
+- `cyrius build` without arguments writes to `build/`, and the driver binary that
+  had been committed at the root of the repository is gone.
+
+### Added
+
+- `tests/lsp_client.tcyr` runs the client against scripted servers and decides
+  which bytes arrive when: 301 assertions, and 29 more in processes of their own.
+- `tests/real_server.tcyr` opens a document with the `cyrius-lsp` on `PATH`, reads
+  its diagnostics, asks for definitions and 301 references, changes and saves the
+  document and stops: 24 assertions. No test here had called
+  `lsp_client_start_default()` until now.
+- Nineteen more assertions in `tests/subprocess.tcyr`, for `lsp_proc_kill`,
+  `lsp_proc_recv_nb` and `lsp_proc_set_nonblock`, which only the client had called
+  so far, and six more in `tests/lsp_position.tcyr` and `tests/lsp_documents.tcyr`.
+  In all 595 assertions in nine suites, 216 in seven before.
+
+### Documentation
+
+- The README described the 0.1.0 scaffold. It now describes the bundle, how cyim
+  takes it in and which hooks the reference glue registers.
+- The roadmap begins with what is open and what each item waits for. `gd` / `gr`,
+  cross-file jumps and the reference list, which shipped in 1.1.0 and 1.2.0, were
+  still listed as waiting for cyim.
+- `state.md`, `SECURITY.md`, `CONTRIBUTING.md`, the ADR index and the guide no
+  longer name files, functions and gates that do not exist.
+
 ## [1.5.5] — 2026-12-10
 
 ### Changed

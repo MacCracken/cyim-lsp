@@ -17,19 +17,21 @@ Public surface is API-frozen at v1.0.0
 1. **Read [`CLAUDE.md`](CLAUDE.md).** Durable rulebook for this
    project — process, hard constraints, Cyrius idioms,
    documentation conventions.
-2. **Run the full local check** that CI runs:
+2. **Run the full local check.** CI runs the builds and the tests of
+   it; the rest is up to you:
    ```sh
    cyrius deps                                    # resolve stdlib deps
    cyrius build src/main.cyr build/cyim-lsp       # standalone smoke driver
-   CYRIUS_DCE=1 cyrius build ...                  # DCE parity
+   cyrius build --agnos src/main.cyr build/cyim-lsp-agnos
    cyrius test                                    # all .tcyr suites
    cyrius fuzz                                    # fuzz harnesses
+   cyrius bench                                   # benchmarks
    cyrius lint src/*.cyr                          # advisory only
    cyrius distlib                                 # regenerate dist/cyim-lsp.cyr
    ```
    Everything must be green. After distfile-affecting changes, the
-   regenerated `dist/cyim-lsp.cyr` must be committed — CI verifies
-   it matches a fresh `cyrius distlib` run.
+   regenerated `dist/cyim-lsp.cyr` must be committed — the release
+   workflow verifies it matches a fresh `cyrius distlib` run.
 3. **Update the CHANGELOG.** New behavior gets a bullet under
    `[Unreleased]`. Any change to a public symbol enumerated in
    [ADR 0001](docs/adr/0001-api-freeze.md) is a breaking change
@@ -56,8 +58,8 @@ features without a prior conversation:
 
 ## Versioning & API freeze
 
-The plugin ABI surface (the `cyim_lsp_*` functions, callback
-signatures, registration order) is frozen at v1.0.0. See
+The bundle's public surface (the `jsonrpc_*` and `lsp_*` functions and
+the callback signatures) is frozen at v1.0.0. See
 [ADR 0001](docs/adr/0001-api-freeze.md) for the full enumerated
 surface and the breaking-change policy.
 

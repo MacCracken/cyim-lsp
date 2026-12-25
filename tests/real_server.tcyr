@@ -1,0 +1,152 @@
+# tests/real_server.tcyr — the client against the real cyrius-lsp
+#
+# `lsp_client_start_default()` is what an editor calls, and it was broken from
+# v0.2.0 to v1.5.2 while every other test passed, because none called it. This
+# file does what an editor does with it: open a document, read the diagnostics,
+# ask for definitions and references, stop.
+#
+# The cyrius toolchain ships `cyrius-lsp` beside `cyrius`, so whoever can run
+# this test has it on PATH. When it is missing, the first assertion fails.
+
+include "src/jsonrpc.cyr"
+include "src/subprocess.cyr"
+include "src/lsp_diags.cyr"
+include "src/lsp_client.cyr"
+include "src/lsp_state.cyr"
+include "src/lsp_position.cyr"
+include "src/lsp_documents.cyr"
+
+const CALLS = 300;
+
+# A document of `CALLS` calls to one function and one call to a function that
+# does not exist.
+fn _document() {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "# a comment\nfn helper(a) {\n    return a + 1;\n}\n\nfn main() {\n    var x = 0;\n");
+    var i = 0;
+    while (i < CALLS) {
+        str_builder_add_cstr(sb, "    x = helper(x);\n");
+        i = i + 1;
+    }
+    str_builder_add_cstr(sb, "    return nosuch(x);\n}\n\nvar r = main();\n");
+    return str_cstr(str_builder_build(sb));
+}
+
+fn main() {
+    alloc_init();
+    var dir = str_cstr(str_from_int(sys_getpid()));
+    var path = alloc(64);
+    memcpy(path, "/tmp/cyim-lsp-real-", 19);
+    memcpy(path + 19, dir, strlen(dir) + 1);
+    memcpy(path + strlen(path), ".cyr", 5);
+    var text = _document();
+    assert_eq(file_write_all(path, text, strlen(text)), strlen(text), "document written");
+    var uri = lsp_path_to_uri(path);
+
+    test_group("start, open, diagnostics");
+    var rc = lsp_client_start_default();
+    assert_eq(rc, 0, "cyrius-lsp from PATH answers initialize");
+    if (rc != 0) {
+        sys_unlink(path);
+        return assert_summary();
+    }
+    assert_gt(lsp_client_running(), 0, "attached");
+    var entry = lsp_state_create(1, uri);
+    assert_eq(lsp_doc_send_did_open(entry, text, strlen(text)), 0, "didOpen sent");
+    assert_eq(lsp_state_is_opened(entry), 1, "document open");
+    # The server compiles before it says anything: up to two minutes for that.
+    var tries = 0;
+    while (tries < 120) {
+        _lsp_drain_frames(&lsp_diags_handle_frame);
+        if (lsp_diags_lookup(uri) != 0) { tries = 120; }
+        if (tries < 120) { _lsp_proc_wait(_lsp_proc, 1000); }
+        tries = tries + 1;
+    }
+    var diags = lsp_diags_lookup(uri);
+    assert_neq(diags, 0, "diagnostics for the document");
+    assert_gt(lsp_diags_count(diags, 1), 0, "with at least one error");
+    var named = 0;
+    var i = 0;
+    while (i < lsp_diags_entry_count(diags)) {
+        var msg = lsp_diag_tuple_msg(lsp_diags_entry_tuple(diags, i));
+        if (_lsp_diags_find(msg, strlen(msg), 0, "nosuch") >= 0) { named = named + 1; }
+        i = i + 1;
+    }
+    assert_gt(named, 0, "one names the function that does not exist");
+
+    test_group("fifty definition requests, fifty answers");
+    var line_slot[8];
+    var char_slot[8];
+    var call = _lsp_diags_find(text, strlen(text), 0, "helper(x)");
+    lsp_pos_offset_to_lc(text, strlen(text), call + 2, &line_slot, &char_slot);
+    assert_eq(load64(&line_slot), 7, "the first call is on line 8");
+    var at_line = load64(&line_slot);
+    var at_char = load64(&char_slot);
+    var len_slot[8];
+    var right = 0;
+    var used = alloc_used();
+    i = 0;
+    while (i < 50) {
+        store64(&len_slot, 0);
+        var resp = lsp_nav_request_sync(uri, at_line, at_char, "textDocument/definition", &len_slot);
+        if (resp != 0) {
+            var blen = load64(&len_slot);
+            var line = lsp_pos_extract_first_line(resp, blen);
+            var ch = lsp_pos_extract_first_character(resp, blen);
+            if (line == 1 && ch == 3 && lsp_streq(lsp_pos_extract_uri(resp, blen), uri) == 1) { right = right + 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq(right, 50, "each names line 2, column 4 of the document");
+    # Until 1.5.6 every look for an answer took 16 KB from the heap for good.
+    assert_lt(alloc_used() - used, 1048576, "fifty requests take less than 1 MB of heap");
+
+    test_group("an answer of more than 16 KB");
+    store64(&len_slot, 0);
+    var refs = lsp_nav_request_sync(uri, at_line, at_char, "textDocument/references", &len_slot);
+    assert_neq(refs, 0, "references answered");
+    if (refs != 0) {
+        assert_gt(load64(&len_slot), 16384, "more than 16 KB");
+        var found = _lsp_diags_count_pattern(refs, load64(&len_slot), "\"uri\":\"");
+        assert_eq(found, CALLS + 1, "every call and the function itself");
+    }
+
+    test_group("didChange and didSave");
+    # "return nosuch(x)" becomes "return helper(x)".
+    var fixed = alloc(strlen(text) + 1);
+    memcpy(fixed, text, strlen(text) + 1);
+    memcpy(fixed + _lsp_diags_find(text, strlen(text), 0, "nosuch"), "helper", 6);
+    assert_eq(lsp_doc_send_did_change(entry, fixed, strlen(fixed)), 0, "didChange sent");
+    assert_eq(lsp_state_version(entry), 2, "the document's second version");
+    # cyrius-lsp compiles the file, not the text in the message, so save it too.
+    assert_eq(file_write_all(path, fixed, strlen(fixed)), strlen(fixed), "document saved");
+    assert_eq(lsp_doc_send_did_save(uri), 0, "didSave sent");
+    tries = 0;
+    while (tries < 120) {
+        _lsp_drain_frames(&lsp_diags_handle_frame);
+        if (lsp_diags_count(lsp_diags_lookup(uri), 1) == 0) { tries = 120; }
+        if (tries < 120) { _lsp_proc_wait(_lsp_proc, 1000); }
+        tries = tries + 1;
+    }
+    assert_eq(lsp_diags_count(lsp_diags_lookup(uri), 1), 0, "the corrected text has no error");
+    store64(&len_slot, 0);
+    var after = lsp_nav_request_sync(uri, at_line, at_char, "textDocument/definition", &len_slot);
+    assert_neq(after, 0, "and the server still answers");
+
+    test_group("stop");
+    var pid = lsp_client_running();
+    _lsp_stop_wait_ms = 60000;    # it may still be compiling what was saved
+    assert_eq(_lsp_shutdown_handshake(), 0, "the server answers shutdown");
+    assert_eq(lsp_client_stop(), 0, "stop returns 0");
+    assert_eq(lsp_client_running(), 0, "detached");
+    assert_lt(sys_kill(pid, 0), 0, "the process is gone");
+    sys_unlink(path);
+    return assert_summary();
+}
+
+fn _entry() {
+    var exit_code = main();
+    syscall(SYS_EXIT, exit_code);
+    return 0;
+}
+_entry();

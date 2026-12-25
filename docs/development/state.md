@@ -5,6 +5,24 @@
 
 ## Version
 
+**1.5.6** — Toolchain `6.7.18` → `6.7.24`, and the client against a real
+server. 2026-12-24. The receive path keeps what it has read between two calls:
+until now a frame that arrived in two pieces was lost, and an answer of more
+than 16 KB never came through at all, which is what `:lsp-find-refs` got for a
+common function. A request waits up to 5 seconds for its answer, not for 5000
+looks at an empty pipe, which were over in a few milliseconds. Starting and
+stopping a server have limits too. One that does not exit is ended, and so is
+`cyrius-lsp` in the middle of a compile that takes longer than a second. The
+start takes only the answer that carries the id of its request. A write to a
+server that is gone raises no SIGPIPE, which matters to a consumer without a
+guard of its own; cyim has had one since 1.11.0. The server starts with an empty
+signal mask, and an edit does not start it again after a failed start; cyim had
+asked for both. Details and measurements in [`CHANGELOG.md`](../../CHANGELOG.md).
+
+**1.5.5** — Toolchain `6.6.2` → `6.7.18`, no source change. 2026-12-10.
+
+**1.5.4** — Toolchain `6.5.18` → `6.6.2`, no source change. 2026-09-11.
+
 **1.5.3** — **LSP starts.** Shipped 2026-08-23. `_lsp_proc_exec` declared
 `var argv[4]` — **four bytes** for four 64-bit pointers, so every spawn
 overran it and `lsp_client_start_default()` has answered -1 for every
@@ -43,7 +61,7 @@ number are branched per target (agnos assigns 0/2/3/72 to different calls);
 
 **1.5.0** — Open-in-split for `:lsp-find-refs` shipped 2026-05-09. Consumer-side activation against cyim 1.6.6's `plugin_buf_load_file_split` ABI. Two new ex-commands: `:lsp-find-refs-split` (horizontal) and `:lsp-find-refs-vsplit` (vertical) — both share the existing find/parse/display flow via a new `_cyim_lsp_ex_find_refs_with_mode(s, mode)` helper that sets a module-level `_cyim_lsp_ref_split_mode` global. The single `_cyim_lsp_on_ref_select` callback branches on the mode at jump time, routing to `plugin_buf_load_file` (mode 0; existing behaviour preserved byte-for-byte) or `plugin_buf_load_file_split(..., SPLIT_HORIZONTAL/SPLIT_VERTICAL)` (modes 1/2). `[lib]` bundle source **unchanged from 1.4.0** — banner-only distfile delta (2425 lines, byte-identical otherwise). Same convention as 1.1.0/1.2.0 example-glue activations. Cut as a minor so consumers can track the new ex-command surface via the version delta. Minimum cyim version for the new glue: 1.6.6. Public API freeze (ADR 0001) holds — no [lib] symbol changed shape. Closes the long-deferred "open-in-split" carry-over from cyim's 1.5.x polish list — cyim 1.6.7 picks up.
 
-**1.4.0** — `lsp_ref_preview(uri, line, max_chars)` shipped 2026-05-09. Source-line previews in the `:lsp-find-refs` quickfix picker. Second real `[lib]` bundle source change in the 1.x line (after 1.2.1's `lsp_uri_decode`). Public helper in `src/lsp_position.cyr` reads the file via `file_read_all` (1 MiB cap; bigger files fall back to no-preview), walks to line N (0-indexed, LSP wire convention), strips leading whitespace and trailing CR, caps at caller-controlled `max_chars`. Reference glue's `_cyim_lsp_label_for_ref` formatter appends the snippet after `filename:line:col` separated by two spaces. Cut as a minor per ADR 0001's freeze envelope (additive symbol). 14 new test assertions; 210 total. Distfile 2305 → 2425 lines (+120 = `lsp_ref_preview` body + header). Closes the "reference previews" carry-over from cyim's 1.5.x deferred polish list — cyim 1.6.5 picks up.
+**1.4.0** — `lsp_ref_preview(uri, line, max_chars)` shipped 2026-05-09. Source-line previews in the `:lsp-find-refs` quickfix picker. Second real `[lib]` bundle source change in the 1.x line (after 1.2.1's `lsp_uri_decode`). Public helper in `src/lsp_position.cyr` reads the file via `file_read_all` (the first 1 MiB of it; a line behind that has no preview), walks to line N (0-indexed, LSP wire convention), strips leading whitespace and trailing CR, caps at caller-controlled `max_chars`. Reference glue's `_cyim_lsp_label_for_ref` formatter appends the snippet after `filename:line:col` separated by two spaces. Cut as a minor per ADR 0001's freeze envelope (additive symbol). 14 new test assertions; 210 total. Distfile 2305 → 2425 lines (+120 = `lsp_ref_preview` body + header). Closes the "reference previews" carry-over from cyim's 1.5.x deferred polish list — cyim 1.6.5 picks up.
 
 **1.3.0** — Toolchain pin bump cyrius `5.9.16` → `5.10.10` shipped 2026-05-09. Catch-up cut mirroring cyim's 1.6.1 toolchain move. Pure pin change — no `[lib]` source modifications, no example-glue changes, no protocol or behaviour delta. Cut as a minor (1.2.x → 1.3.0) because consumers pinning cyim-lsp need to know the toolchain expectation moved (same convention vyakarana followed at its 2.2.0 cut). cyim's 1.6.1 already moved cyim-lsp's `[package].cyrius` value in-tree; 1.3.0 publishes that as a tag so cyim 1.6.3 can consume via `[deps.cyim-lsp].tag = "1.3.0"`. Distfile regenerated under 5.10.10 — 2305 lines (banner-only delta vs 1.2.1; no symbol changes). All gates green: 7 test suites / 196 assertions / 1 fuzz / 10 src files lint-clean (per-file iteration, fix mirrored from cyim 1.6.2's lint-correctness pass).
 
@@ -123,9 +141,11 @@ response helper. Position conversions.
 
 ## Toolchain
 
-- **Cyrius pin**: `5.9.16` (in `cyrius.cyml [package].cyrius`)
-- **cyim ABI target** (consumer-side glue): cyim 1.3.6 / [ADR 0004](https://github.com/MacCracken/cyim/blob/main/docs/adr/0004-plugin-abi-freeze.md)
-  (frozen surface — stable across cyim 1.x). The bundle itself
+- **Cyrius pin**: `6.7.24` (in `cyrius.cyml [package].cyrius`). A consumer
+  of the bundle needs 6.7.22 or later (`sys_clock_monotonic_ns`; `alloc_push`,
+  `alloc_pop` and `memmove` since 6.7.19).
+- **cyim ABI target** (consumer-side glue): cyim 1.6.6 or later (`plugin_buf_load_file_split`); the surface is frozen by [ADR 0004](https://github.com/MacCracken/cyim/blob/main/docs/adr/0004-plugin-abi-freeze.md)
+  and stable across cyim 1.x. The bundle itself
   has no cyim version coupling; only `docs/examples/cyim_glue.cyr`
   references the cyim plugin ABI.
 
@@ -140,8 +160,12 @@ response helper. Position conversions.
 - `src/subprocess.cyr` — bidirectional-pipe primitives. Public:
   `lsp_proc_spawn`, `lsp_proc_send`, `lsp_proc_recv`,
   `lsp_proc_close` (idempotent), `lsp_proc_kill`, `lsp_proc_pid`,
-  `lsp_proc_set_nonblock`, `lsp_proc_recv_nb`. 32 B handle struct;
-  two pipe pairs for bidirectional traffic.
+  `lsp_proc_set_nonblock`, `lsp_proc_recv_nb`, `lsp_have_subproc`.
+  32 B handle struct; two pipe pairs for bidirectional traffic. A write
+  to a server that is gone answers -EPIPE and raises no SIGPIPE (Linux).
+  `lsp_proc_close` waits for the child as long as it runs; the client ends
+  its server with the internal `_lsp_proc_end`, which goes from a wait over
+  SIGTERM to SIGKILL.
 - `src/lsp_diags.cyr` — publishDiagnostics walker. Public:
   `lsp_diags_handle_frame`, `lsp_diags_lookup`, `lsp_diags_count`,
   `lsp_diags_format_status`, `lsp_diags_entry_count`,
@@ -153,8 +177,11 @@ response helper. Position conversions.
   `lsp_client_start(cmd_path)`, `lsp_client_start_default()`,
   `lsp_client_stop`, `lsp_client_running`, `lsp_client_proc`,
   `lsp_client_describe`. Internal: `_lsp_initialize`,
-  `_lsp_shutdown_handshake`, `_lsp_recv_frame` (16 KB cap),
-  `_lsp_send_all`, `_lsp_drain_frames`, `_lsp_request_sync`.
+  `_lsp_shutdown_handshake`, `_lsp_detach`, `_lsp_send_all` (no limit, for
+  documents), `_lsp_send_by` (with one), `_lsp_request_sync`,
+  and `_lsp_drain_frames` over one receive buffer that grows from 16 KB
+  to at most 32 MiB. cyim's glue calls `_lsp_drain_frames` once per frame
+  it draws.
 - `src/lsp_state.cyr` — per-buffer state vec of 32 B entries
   `{buf_ptr (opaque key), version, opened, uri}`. Linear lookup.
   Public: `lsp_state_init/lookup/create/bump_version/mark_opened/
@@ -162,7 +189,8 @@ response helper. Position conversions.
 - `src/lsp_position.cyr` — line↔char/offset on flat (ptr, len).
   Public: `lsp_pos_offset_to_lc`, `lsp_pos_lc_to_offset`,
   `lsp_pos_extract_uri`, `lsp_pos_extract_first_line`,
-  `lsp_pos_extract_first_character`. v1.0.2: parameterized to
+  `lsp_pos_extract_first_character`, `lsp_uri_decode`,
+  `lsp_ref_preview`. v1.0.2: parameterized to
   take `(content, content_len)` instead of opaque `b`; renamed
   to drop underscore prefix.
 - `src/lsp_documents.cyr` — didOpen/didChange/didSave/nav senders.
@@ -194,49 +222,52 @@ consumers as code — copied verbatim into the consumer's tree):**
 ## Build artifacts
 
 - `build/cyim-lsp` — standalone driver binary
-- `dist/cyim-lsp.cyr` — bundled distfile, **2163 lines** (v1.0.2),
-  produced by `cyrius distlib`. Verified to contain zero
-  references to cyim-side symbols (`editor_*`, `buf_get`,
-  `buf_len`, `plugin_register_*`, `DIAG_*`, `ACT_NONE`,
-  `diag_new`). cyim consumes via `include "lib/cyim-lsp.cyr"`
-  after `cyrius deps` resolves the plugin entry.
+- `dist/cyim-lsp.cyr` — bundled distfile, **2844 lines** (v1.5.6),
+  produced by `cyrius distlib` together with its list of stdlib leaves,
+  `dist/cyim-lsp.deps`. It holds no reference to cyim-side symbols
+  (`editor_*`, `buf_get`, `buf_len`, `plugin_register_*`, `DIAG_*`,
+  `ACT_NONE`, `diag_new`). cyim consumes it via
+  `include "lib/cyim-lsp.cyr"` after `cyrius deps`.
 
 ## Tests
 
-- `src/test.cyr` (`[build].test`) — 3 assertions (smoke) PASS
-- `tests/cyim-lsp.tcyr` — 2 assertions (scaffold smoke) PASS
-- `tests/jsonrpc.tcyr` — 24 assertions (framing + F-1) PASS
-- `tests/subprocess.tcyr` — **24 assertions** PASS (/bin/cat round-trip, plus
-  the v1.5.3 spawn-WITH-ARGUMENTS regression via `/usr/bin/env cat` — the
-  shape no test covered for eight releases, and the one the argv bug needed)
-- `tests/lsp_diags.tcyr` — 47 assertions (counts + tuples + F-2) PASS
-- `tests/lsp_position.tcyr` — 68 assertions (positions + Location parser + previews) PASS
-- `tests/lsp_documents.tcyr` — 48 assertions (escape, builders, content_to_json,
-  state, lsp_streq) PASS — was 39 at v1.0.1; v1.0.2 added
-  `lsp_content_to_json_string`, `_lsp_nav_build_params`,
-  `lsp_streq` coverage.
-- `cyrius tests` — **213 assertions all PASS** across 6 suites (was 174 at v1.0.2; +9 at v1.5.3 for the spawn-with-arguments regression).
-- `fuzz/jsonrpc.fcyr` — random byte feeder; 5000 buffers PASS.
-- `cyrius lint src/*.cyr` — 0 warnings; `cyrfmt --check` clean; `--agnos` and `--aarch64` cross-builds pass.
-- **Real-server handshake:** cyim's `cyrius smoke`
-  (`tests/smcyr/lsp_fold.smcyr`) drives spawn + `initialize` + `stop` against
-  a real `cyrius-lsp`. **13 passed / 0 failed at v1.5.3** — it was 4 / 9 from
-  v0.2.0 through v1.5.2, which is the argv bug. That harness lives in cyim's
-  tree and is not yet a CI step there; making it one is tracked as the
-  structural half of cyim's BUG-002.
+| Suite | Assertions | Covers |
+|---|---|---|
+| `src/test.cyr` (`[build].test`) | 3 | smoke |
+| `tests/cyim-lsp.tcyr` | 2 | smoke |
+| `tests/jsonrpc.tcyr` | 24 | framing |
+| `tests/subprocess.tcyr` | 43 | spawn, pipes, non-blocking reads, kill, close, against `/bin/cat` and `/usr/bin/env cat` |
+| `tests/lsp_diags.tcyr` | 47 | diagnostics walker and table |
+| `tests/lsp_documents.tcyr` | 50 | escape, message builders, document table |
+| `tests/lsp_position.tcyr` | 72 | positions, Location parser, URI decoding, previews |
+| `tests/lsp_client.tcyr` | 301 + 29 | the client against scripted servers: split and large frames, stray text, waits, a server that dies, hangs or does not read, signals, allocator scopes. The 29 run in three processes of their own |
+| `tests/real_server.tcyr` | 24 | the client against the `cyrius-lsp` on `PATH` |
+
+- `cyrius test` runs all nine. `tests/real_server.tcyr` fails when no
+  `cyrius-lsp` is on `PATH`; the toolchain ships one.
+- `fuzz/jsonrpc.fcyr` feeds 5000 random buffers to the frame parser.
+  `tests/cyim-lsp.fcyr` is still the empty harness of the scaffold.
+- `tests/cyim-lsp.bcyr`: four benchmarks (frame header, a frame of ten
+  diagnostics, the escape of 10,000 bytes, a frame through a pipe and back).
+- cyim's `tests/smcyr/lsp_fold.smcyr` drives the bundle inside cyim and is a
+  CI step there.
 
 ## Dependencies
 
 Direct (declared in `cyrius.cyml`):
 
 - stdlib — `syscalls`, `alloc`, `fmt`, `io`, `string`, `str`,
-  `vec`, `assert`, `json`, `process`
+  `vec`, `assert`, `process`
+
+The bundle itself needs `syscalls`, `string`, `alloc`, `io`, `vec` and
+`fnptr`; a consumer gets them through `dist/cyim-lsp.deps`.
 
 ## Consumers
 
 | Consumer | Status |
 |---|---|
-| **cyim 1.9.1+** | **pickup pending** — bump `[deps.cyim-lsp].tag` to `1.5.3`. **No cyim source change needed**; the fix is entirely inside the bundle. This is what closes cyim's BUG-002 and takes its `cyrius smoke` from 4/9 to 13/13. Land the `cyrius smoke` CI gate in the same cut — it can go in green then, and not before. |
+| **cyim 1.13.2** | ships 1.5.5 on cyrius 6.7.18. Picking up 1.5.6 takes the tag in `[deps.cyim-lsp]` and a toolchain pin of 6.7.22 or later; its glue needs no edit. |
+| cyim 1.9.1 – 1.13.1 | shipped against cyim-lsp 1.5.3 – 1.5.4, the first with a server that starts. |
 | cyim 1.8.1 – 1.9.0 | shipped against cyim-lsp 1.5.2. Compiles and folds in cleanly; **LSP is non-functional on Linux** (BUG-002). The editor is unaffected — LSP is opt-in, and the failure is loud (`:lsp-status` reports "(not attached)"). |
 | cyim 1.6.7 – 1.8.0 | shipped against cyim-lsp 1.5.0. Same latent argv bug. |
 | cyim 1.5.3 – 1.6.6 | shipped against cyim-lsp 1.2.1 – 1.4.0 (URL-decode, reference previews). Same latent argv bug — present since v0.2.0. |
@@ -245,19 +276,5 @@ Direct (declared in `cyrius.cyml`):
 
 ## Next
 
-**Publish the 1.5.3 tag**, then cyim bumps `[deps.cyim-lsp].tag` to pick it
-up — a tag-only change on cyim's side, plus the `cyrius smoke` CI gate that
-should land in the same cut now that it passes.
-
-Two follow-ups, neither blocking:
-
-- **The toolchain pin is stale.** `[package].cyrius` says `6.5.18`; the
-  installed wrapper and cyim are both on `6.5.35`, so every build here emits a
-  pin-drift warning. Deliberately NOT bundled into 1.5.3 — that cut is one
-  bug fix and nothing else. A toolchain-only patch is the right shape for it
-  (darshana's 0.9.1 is the precedent).
-- **A spawn test that exercises the real client path.** `subprocess.tcyr` now
-  covers argv sizing, but nothing in this repo's own suite calls
-  `lsp_client_start_default()` — the only coverage of that path is cyim's
-  smoke harness, in another tree. That asymmetry is why this bug lived in the
-  gap between two test suites for eight releases.
+What is open, and what it waits for, is in [`roadmap.md`](roadmap.md)
+§ Open.

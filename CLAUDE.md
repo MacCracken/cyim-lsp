@@ -20,10 +20,10 @@ own glue file (reference: `docs/examples/cyim_glue.cyr`).
 - **License**: GPL-3.0-only
 - **Language**: Cyrius (toolchain pinned in `cyrius.cyml [package].cyrius`)
 - **Version**: `VERSION` at the project root is the source of truth
-- **Consumes**: cyrius stdlib (`json`, `process`, etc. — see
-  `cyrius.cyml [deps].stdlib`). The bundle has **zero references**
-  to consumer-side editor symbols. Specific cyim ABI version that
-  consumer-side glue targets lives in `docs/development/state.md`.
+- **Consumes**: cyrius stdlib (see `cyrius.cyml [deps].stdlib`). The
+  bundle has **zero references** to consumer-side editor symbols.
+  Specific cyim ABI version that consumer-side glue targets lives in
+  `docs/development/state.md`.
 - **Spawns**: cyrius-lsp from the cyrius toolchain
   (`programs/cyrius-lsp.cyr`); JSON-RPC 2.0 over stdin/stdout
   pipes
@@ -114,7 +114,7 @@ cyrius distlib                               # produce dist/cyim-lsp.cyr
 - **Correctness over cleverness** — if it's wrong, the bugs own you
 - Test after every change, not after the feature is "done"
 - ONE change at a time — never bundle unrelated changes
-- Build with `cyrius build`, not raw `cat file | cc5` — the
+- Build with `cyrius build`, not raw `cat file | cycc` — the
   manifest auto-resolves deps and prepends includes
 - Source files only need project includes — stdlib / external
   deps auto-resolve from `cyrius.cyml`

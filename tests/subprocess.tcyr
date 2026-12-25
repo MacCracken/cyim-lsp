@@ -12,9 +12,9 @@
 # send/recv plumbing works without coupling tests to cyrius-lsp's
 # protocol details.
 #
-# Real LSP integration tests against cyrius-lsp land in v0.4.0 +
-# alongside the document-sync handlers (didOpen / didSave /
-# didChange).
+# The client on top of these primitives is tested against scripted
+# servers in tests/lsp_client.tcyr and against the real cyrius-lsp
+# in tests/real_server.tcyr.
 
 include "src/jsonrpc.cyr"
 include "src/subprocess.cyr"
@@ -140,8 +140,41 @@ fn main() {
     assert_eq(_byte_eq(&bbuf, bmsg, blen), 1, "byte-equal round-trip");
     lsp_proc_close(pb);
 
+    test_group("non-blocking reads: nothing there, bytes, end of file");
+    var c = lsp_proc_spawn("/bin/cat", 0, 0);
+    var cbuf[16];
+    assert_eq(lsp_proc_set_nonblock(c), 0, "read end is non-blocking");
+    assert_eq(lsp_proc_recv_nb(c, &cbuf, 16), 0 - 2, "nothing there -> -2");
+    assert_eq(lsp_proc_send(c, msg, msg_len), msg_len, "sent to cat");
+    assert_eq(fd_wait_ready(load64(c + 8), 0, 60000), 1, "the echo arrives");
+    assert_eq(lsp_proc_recv_nb(c, &cbuf, 16), msg_len, "its length");
+    assert_eq(_byte_eq(&cbuf, msg, msg_len), 1, "byte-equal to sent");
+
+    test_group("lsp_proc_kill ends the child with SIGTERM");
+    assert_eq(lsp_proc_kill(c), 0, "signal sent");
+    assert_eq(fd_wait_ready(load64(c + 8), 0, 60000), 1, "its stdout closes");
+    assert_eq(lsp_proc_recv_nb(c, &cbuf, 16), 0, "end of file -> 0");
+    var status[8];
+    store64(&status, 0);
+    assert_eq(sys_waitpid(lsp_proc_pid(c), &status, 0), lsp_proc_pid(c), "it has ended");
+    assert_eq(load32(&status) & 127, 15, "by signal 15");
+
+    test_group("a pipe that is closed already");
+    sys_close(load64(c + 8));
+    assert_eq(lsp_proc_recv_nb(c, &cbuf, 16), 0 - 1, "a failed read -> -1");
+    assert_eq(lsp_proc_set_nonblock(c), 0 - 1, "a failed fcntl -> -1");
+
+    test_group("kill, recv_nb and set_nonblock without a child");
+    lsp_proc_close(c);
+    assert_eq(lsp_proc_kill(c), 0 - 1, "kill on closed -> -1");
+    assert_eq(lsp_proc_recv_nb(c, &cbuf, 16), 0 - 1, "recv_nb on closed -> -1");
+    assert_eq(lsp_proc_set_nonblock(c), 0 - 1, "set_nonblock on closed -> -1");
+    assert_eq(lsp_proc_kill(0), 0 - 1, "kill on 0 -> -1");
+    assert_eq(lsp_proc_recv_nb(0, &cbuf, 16), 0 - 1, "recv_nb on 0 -> -1");
+    assert_eq(lsp_proc_set_nonblock(0), 0 - 1, "set_nonblock on 0 -> -1");
+
     return assert_summary();
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

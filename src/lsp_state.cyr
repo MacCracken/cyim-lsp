@@ -27,13 +27,15 @@
 #   +8   version        (i64; starts at 0, bumped to 1 on first
 #                        didOpen/didChange)
 #   +16  opened         (0 = didOpen not yet sent; 1 = sent)
-#   +24  uri            (NUL-term cstring; heap-allocated, owned
-#                        by entry; lives for process lifetime)
+#   +24  uri            (NUL-term cstring; the entry's own copy;
+#                        lives for process lifetime)
 
 var _lsp_state_table = 0;
 
 fn lsp_state_init() {
+    var held = _lsp_keep_begin();
     if (_lsp_state_table == 0) { _lsp_state_table = vec_new(); }
+    _lsp_keep_end(held);
     return 0;
 }
 
@@ -53,17 +55,34 @@ fn lsp_state_lookup(b) {
     return 0;
 }
 
-# Create a new entry for buf_ptr `b` with the given URI. Returns
-# the entry pointer or 0 on alloc failure. Caller should check
-# lsp_state_lookup first to avoid duplicates.
+# Create a new entry for buf_ptr `b` with the given URI, which is
+# copied. Returns the entry pointer or 0 on alloc failure. Caller
+# should check lsp_state_lookup first to avoid duplicates.
+#
+# The entry outlives this call, so it comes from the default heap even when the
+# consumer has an allocator scope open.
 fn lsp_state_create(b, uri) {
     if (_lsp_state_table == 0) { lsp_state_init(); }
+    var held = _lsp_keep_begin();
+    var e = _lsp_state_add(b, uri);
+    _lsp_keep_end(held);
+    return e;
+}
+
+fn _lsp_state_add(b, uri) {
+    var own_uri = 0;
+    if (uri != 0) {
+        var size = strlen(uri) + 1;
+        own_uri = alloc(size);
+        if (own_uri == 0) { return 0; }
+        memcpy(own_uri, uri, size);
+    }
     var e = alloc(32);
     if (e == 0) { return 0; }
     store64(e,      b);
     store64(e + 8,  0);     # version
     store64(e + 16, 0);     # opened
-    store64(e + 24, uri);
+    store64(e + 24, own_uri);
     vec_push(_lsp_state_table, e);
     return e;
 }

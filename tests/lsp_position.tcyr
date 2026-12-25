@@ -243,8 +243,32 @@ fn main() {
     var p_miss = lsp_ref_preview("file:///tmp/cyim-lsp-this-does-not-exist-12345.txt", 0, 80);
     assert_eq(p_miss, 0, "missing file -> null");
 
+    test_group("ref_preview: 200 previews take their text from the heap, no more");
+    var used = alloc_used();
+    var k = 0;
+    var right = 0;
+    while (k < 200) {
+        if (_streq(lsp_ref_preview(fixture_uri, 6, 80), "after empty") == 1) { right = right + 1; }
+        k = k + 1;
+    }
+    assert_eq(right, 200, "every one is the line asked for");
+    assert_lt(alloc_used() - used, 65536, "less than 64 KB for all of them");
+
+    test_group("ref_preview: a file of more than 1 MiB");
+    # 70,000 lines of 16 bytes. 1 MiB holds the first 65,536 of them.
+    var big = alloc(1120000);
+    k = 0;
+    while (k < 70000) {
+        memcpy(big + k * 16, "0123456789abcde\n", 16);
+        k = k + 1;
+    }
+    file_write_all(fixture_path, big, 1120000);
+    assert_eq(_streq(lsp_ref_preview(fixture_uri, 65535, 80), "0123456789abcde"), 1, "the last line read");
+    assert_eq(lsp_ref_preview(fixture_uri, 65537, 80), 0, "a line behind it -> null");
+    sys_unlink(fixture_path);
+
     return assert_summary();
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

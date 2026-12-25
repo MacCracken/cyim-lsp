@@ -31,44 +31,30 @@
 # parent's ends, dup2's its halves to stdin/stdout, then execve.
 
 # =====================================================================
-# Capability gate — the spawn half does not exist on agnos.
+# Capability gate — this file starts no child on agnos.
 # =====================================================================
 #
-# agnos has no `sys_fork` / `sys_execve` / `sys_dup2` at all. Its frozen
-# process band is run-to-completion only — `execwait#37` (load a static ELF64,
-# block until it exits) and `spawn_path#43` (non-blocking, but with no way to
-# wire the child's stdin/stdout to a pipe). Neither can host the *persistent
-# bidirectional* connection LSP is defined on, and there is no language server
-# to spawn on agnos anyway. `fork` is reserved as syscall #96 and unimplemented
-# (agnos `docs/development/roadmap.md`), so this is not a near-term gap to code
-# around — it is a capability the target does not have.
+# A language server is a child that lives as long as the editor does and is
+# spoken to over two pipes. This file starts it with `sys_fork`, `sys_dup2`
+# and `sys_execve`, and the cyrius stdlib has no `sys_dup2` and no
+# `sys_execve` for agnos. It does have `sys_fork`, `sys_pipe`,
+# `sys_exec_redirect` and `sys_spawn_argv` there by now, so an agnos arm could
+# be written; nobody has needed one, because no language server is built for
+# agnos and there is no `/usr/bin/env` to find it with (docs/development/
+# roadmap.md).
 #
-# ⛔ THIS GATE IS NOT ONLY ABOUT COMPILING. Three functions here reach the
-# kernel by RAW LINUX SYSCALL NUMBER, and agnos assigns those same numbers to
-# completely different calls — so on agnos they would not fail, they would do
-# something else and look like they worked:
-#
-#     used here      Linux            agnos (syscalls_x86_64_agnos.cyr)
-#     syscall(0,…)   read             SYS_EXIT        — terminates the editor
-#     syscall(2,…)   open             SYS_GETPID      — returns a pid, so the
-#                                                       `fd < 0` guard PASSES
-#     syscall(3,…)   close            SYS_SPAWN       — spawns an in-memory ELF
-#     syscall(72,…)  fcntl            SYS_SHM_WRITE   — writes shared memory
-#
-# `syscall(72, read_fd, 4, flags | 2048)` — a "set O_NONBLOCK" — is
-# `shm_write(id, user_src, size)` on agnos. That is the worst shape available:
-# a silent write through a caller-controlled pointer, from code whose stated
-# intent is to flip a flag. Gating these out of the agnos build is the fix; a
-# runtime `if` would still leave the call sites compiled and one bad branch
-# away from firing. Same class of per-target hazard kriya documents in
-# `src/lib/sys.cyr` ("raw Linux-numbered syscalls are a silent footgun").
+# ⛔ NO SYSCALL IS NAMED BY NUMBER HERE. agnos gives the Linux numbers other
+# meanings: 0 is exit there, 2 is getpid, 3 is spawn and 72 is a write into
+# shared memory, so a raw Linux number does not fail on agnos, it does
+# something else and looks as if it worked. Until 1.5.6 three functions in this
+# file did it and had to be gated for that reason alone.
 #
 # ⛔ THE ARMS MUST WRAP WHOLE FUNCTION BODIES, NOT SIT INSIDE THEM AS AN EARLY
 # RETURN. `#ifdef CYRIUS_TARGET_AGNOS return 0; #endif` at the top of a function
 # leaves the REST of that function outside the conditional and therefore still
 # compiled — the undefined symbol survives, and only the runtime path changes.
-# Every function below that touches the spawn half is written as a matched
-# `#ifdef` / `#ifndef` PAIR of complete definitions.
+# Every function below that calls something agnos does not have is written as a
+# matched `#ifdef` / `#ifndef` PAIR of complete definitions.
 #
 # `LSP_HAVE_SUBPROC` is the consumer-facing flag: 0 means `lsp_proc_spawn` will
 # always refuse, so a consumer can skip registering LSP entirely (cyim does
@@ -77,7 +63,7 @@
 
 #ifdef CYRIUS_TARGET_AGNOS
 enum LspSysCap {
-    LSP_HAVE_SUBPROC = 0;   # no fork / execve / dup2; no fcntl
+    LSP_HAVE_SUBPROC = 0;   # no execve / dup2
 }
 #endif
 #ifndef CYRIUS_TARGET_AGNOS
@@ -92,9 +78,43 @@ fn lsp_have_subproc() {
     return LSP_HAVE_SUBPROC;
 }
 
-# Read /proc/self/environ and build a NUL-terminated envp array of
-# cstring pointers suitable for execve. Returns 0 on read or alloc
-# failure (caller falls back to empty envp).
+# What the client keeps between calls (the proc handle, the receive buffer, the
+# diagnostics and document tables) must not come from a consumer's allocator
+# scope: since cyrius 6.7.19 `alloc_push` sends every `alloc()` to the scope,
+# and popping it takes the memory back while the client still points at it.
+# `_lsp_keep_begin` puts the default heap in front for the allocations that
+# stay; hand its answer to `_lsp_keep_end`. (`alloc_reset()` empties the default
+# heap itself. After one, nothing the client holds is valid.)
+fn _lsp_keep_begin() {
+    return alloc_push(default_alloc());
+}
+
+fn _lsp_keep_end(held) {
+    if (held == 0) { alloc_pop(); }
+    return 0;
+}
+
+# === Time limits ===
+#
+# A wait in this bundle that has a limit ends at a point on the monotonic clock
+# (`until`), whatever happens while it runs. Counting the turns of the loop says
+# little about time: a turn that finds data is over in microseconds.
+
+fn _lsp_now_ms() {
+    return sys_clock_monotonic_ns() / 1000000;
+}
+
+# Milliseconds from now to `until`; 0 once it has passed.
+fn _lsp_ms_left(until) {
+    var left = until - _lsp_now_ms();
+    if (left < 0) { return 0; }
+    return left;
+}
+
+# Build the child's envp from this process's environment: a NUL-terminated
+# array of pointers to the `NAME=value` strings. Returns 0 when the environment
+# is empty or the array cannot be allocated (the caller then passes an empty
+# one).
 #
 # v1.0.3: introduced because v1.0.0–v1.0.2's empty-envp pattern broke
 # `lsp_client_start_default()` — `/usr/bin/env cyrius-lsp` can't
@@ -103,32 +123,16 @@ fn lsp_have_subproc() {
 # env passthrough is fine; argv hygiene (which v1.0.0 already
 # enforces) remains the command-injection defense.
 #
-# agnos arm: there is no `/proc`, and the raw numbers below mean getpid / exit /
-# spawn there (see the capability-gate note above). Answer 0 — the same "no
-# envp" result the Linux arm gives on read/alloc failure — and let the caller
-# take its existing fallback path. Unreachable in practice because
-# `lsp_proc_spawn` refuses first; defined so the agnos build carries no
-# mis-numbered call at all.
-#ifdef CYRIUS_TARGET_AGNOS
+# v1.5.6: `env_block` instead of an own read of `/proc/self/environ`. That read
+# stopped at 64 KB, so whatever came later in a larger environment never
+# reached the server. The block is shared; it is only read here.
 fn _lsp_proc_envp_from_self() {
-    return 0;
-}
-#endif
-#ifndef CYRIUS_TARGET_AGNOS
-fn _lsp_proc_envp_from_self() {
-    var fd = syscall(2, "/proc/self/environ", 0, 0);   # SYS_open, O_RDONLY
-    if (fd < 0) { return 0; }
-    # 64 KB cap: typical environ is < 4 KB; 64 KB covers any reasonable
-    # interactive session including XDG / DBUS / dev-tool exports.
-    var buf = alloc(65536);
-    if (buf == 0) {
-        syscall(3, fd);   # SYS_close
-        return 0;
-    }
-    var n = syscall(0, fd, buf, 65536);   # SYS_read
-    syscall(3, fd);
-    if (n <= 0) { return 0; }
-    # Count NUL-separated entries.
+    var len_slot[8];
+    store64(&len_slot, 0);
+    var buf = env_block(&len_slot);
+    if (buf == 0) { return 0; }
+    var n = load64(&len_slot);
+    # Count NUL-terminated entries.
     var nentries = 0;
     var i = 0;
     while (i < n) {
@@ -154,17 +158,15 @@ fn _lsp_proc_envp_from_self() {
     store64(envp + slot * 8, 0);   # NULL terminator
     return envp;
 }
-#endif
 
 # Build the argv array for execve. Mirrors process.cyr's `_exec3`
 # but inlined here so we don't need to depend on process.cyr's
 # internal-only helper. argv layout: [cmd, arg1?, arg2?, NULL].
 #
-# envp inherits the parent's environment via /proc/self/environ
-# (v1.0.3+). On read/alloc failure falls back to empty envp; that
-# fallback path means /usr/bin/env-based commands won't resolve,
-# but absolute-path commands (lsp_client_start("/abs/path")) still
-# work.
+# envp is the parent's environment (v1.0.3+). When there is none, or no
+# memory for the array, the child gets an empty one; then
+# /usr/bin/env-based commands won't resolve, but absolute-path
+# commands (lsp_client_start("/abs/path")) still work.
 #
 # agnos arm: `sys_execve` does not exist. Answer -1 so a caller that somehow
 # reached here gets a failure rather than an undefined call. (The Linux arm can
@@ -224,6 +226,66 @@ fn _lsp_proc_exec(cmd, arg1, arg2) {
 }
 #endif
 
+# === Signals (Linux only: agnos starts no child here, Windows and macOS have no such stdlib calls) ===
+
+# In the child, before exec. A blocked signal mask and an ignored signal both
+# survive fork and execve, so the server would start with whatever the editor
+# blocks or ignores (cyim blocks SIGWINCH and SIGPIPE). Give it an empty mask and
+# the default SIGPIPE, as the stdlib gives its own children.
+#ifdef CYRIUS_TARGET_LINUX
+fn _lsp_child_signals() {
+    var none[8];
+    store64(&none, 0);
+    sys_sigprocmask(SIG_SETMASK, &none, 0);
+    signal_default(SIGPIPE);
+    return 0;
+}
+#endif
+#ifndef CYRIUS_TARGET_LINUX
+fn _lsp_child_signals() {
+    return 0;
+}
+#endif
+
+# write(2) to the pipe, without the SIGPIPE that a write to a pipe nobody reads
+# any more raises. Its default action ends the process: in a consumer that does
+# nothing about SIGPIPE, the first write to a server that had exited or crashed
+# did that until 1.5.6. (cyim has blocked the signal itself since its 1.11.0.) It
+# is blocked for the length of the write and, when the write came up short, taken
+# out of the queue before the caller's mask comes back; a write to a server that
+# is gone then answers -EPIPE (-32). A caller that has SIGPIPE blocked already
+# deals with it itself and is left alone.
+#ifdef CYRIUS_TARGET_LINUX
+fn _lsp_write_no_sigpipe(fd, buf, len) {
+    var pipe_bit = 1 << (SIGPIPE - 1);
+    var set[8];
+    store64(&set, pipe_bit);
+    var old[8];
+    store64(&old, 0);
+    sys_sigprocmask(SIG_BLOCK, &set, &old);
+    var n = sys_write(fd, buf, len);
+    if ((load64(&old) & pipe_bit) != 0) { return n; }
+    # A reader that goes away in the middle of a long write leaves a positive
+    # count AND the signal, so look for one after every short write.
+    if (n != len) {
+        var sfd = sys_signalfd(0 - 1, &set, SFD_NONBLOCK);
+        # No descriptor to take it with: unblocking now would deliver it, so
+        # SIGPIPE stays blocked.
+        if (sfd < 0) { return n; }
+        var info[128];
+        sys_read(sfd, &info, 128);
+        sys_close(sfd);
+    }
+    sys_sigprocmask(SIG_SETMASK, &old, 0);
+    return n;
+}
+#endif
+#ifndef CYRIUS_TARGET_LINUX
+fn _lsp_write_no_sigpipe(fd, buf, len) {
+    return sys_write(fd, buf, len);
+}
+#endif
+
 # Spawn `cmd` with optional arg1 / arg2 (pass 0 to omit). Sets up
 # bidirectional pipes; returns a 32 B proc handle on success, 0 on
 # any failure (pipe / fork / alloc).
@@ -267,7 +329,9 @@ fn lsp_proc_spawn(cmd, arg1, arg2) {
         return 0;
     }
     if (pid == 0) {
-        # Child: close parent's ends, wire halves to stdin/stdout.
+        # Child.
+        _lsp_child_signals();
+        # Close parent's ends, wire halves to stdin/stdout.
         sys_close(load32(&p_in + 4));   # parent's write end of input pipe
         sys_close(load32(&p_out));      # parent's read end of output pipe
         sys_dup2(load32(&p_in), 0);     # stdin = read end of input pipe
@@ -281,7 +345,9 @@ fn lsp_proc_spawn(cmd, arg1, arg2) {
     # Parent: close child's ends, build the handle.
     sys_close(load32(&p_in));        # child's read end of input pipe
     sys_close(load32(&p_out + 4));   # child's write end of output pipe
+    var held = _lsp_keep_begin();    # the handle lives until the server stops
     var proc = alloc(32);
+    _lsp_keep_end(held);
     if (proc == 0) {
         sys_close(load32(&p_in + 4));
         sys_close(load32(&p_out));
@@ -307,7 +373,7 @@ fn lsp_proc_send(proc, buf, len) {
     if (proc == 0) { return 0 - 1; }
     var pid = load64(proc);
     if (pid < 0) { return 0 - 1; }
-    return sys_write(load64(proc + 16), buf, len);
+    return _lsp_write_no_sigpipe(load64(proc + 16), buf, len);
 }
 
 # Read up to `max` bytes from the child's stdout into `buf`.
@@ -326,6 +392,9 @@ fn lsp_proc_recv(proc, buf, max) {
 # Idempotent: marks the proc handle's pid = -1 after first call so
 # a second close() returns immediately without re-reaping.
 #
+# This waits for as long as the child runs. The client ends its server with
+# `_lsp_proc_end` below, which has a limit.
+#
 # The reap is target-branched. The raw `sys_*` wrappers are per-target by design
 # (`lib/syscalls_<arch>_<os>.cyr`) and agnos's `sys_waitpid` is a 1-arg
 # `sys_waitpid(pid)` that returns the child's exit code DIRECTLY, against Linux's
@@ -336,9 +405,9 @@ fn lsp_proc_recv(proc, buf, max) {
 # them (cyim's own agnos build was the report). Same per-target arity class sigil
 # fixed in 3.9.8 (`_sig_unlink`) and sit in 1.3.4 (`sit_mkdir` / `sit_rmdir`).
 #
-# The spawn half (`sys_fork` / `sys_execve` / `sys_dup2`) has no agnos peer at all,
-# so no LSP server can actually be started there — this branch exists so the
-# bundle COMPILES as dead code on agnos, and is correct if a peer ever lands.
+# `lsp_proc_spawn` refuses on agnos, so no server is started there — this branch
+# exists so the bundle COMPILES as dead code on agnos, and is correct if a spawn
+# arm is ever written.
 fn lsp_proc_close(proc) {
     if (proc == 0) { return 0 - 1; }
     var pid = load64(proc);
@@ -374,42 +443,80 @@ fn lsp_proc_kill(proc) {
     return sys_kill(pid, 15);
 }
 
-# Set O_NONBLOCK on the read pipe (parent reads child stdout).
-# Called by lsp_client.cyr at the end of the initialize handshake
-# so subsequent reads can return -EAGAIN instead of blocking. The
-# write fd stays blocking (we always intend to send our entire
-# message; partial-write handling lives in `_lsp_send_all` already).
-#
-# Constants: F_GETFL = 3, F_SETFL = 4, O_NONBLOCK = 2048 (Linux).
-# SYS_FCNTL = 72 from syscalls_x86_64_linux.cyr.
-#
-# Returns 0 on success, -1 on fcntl failure.
-#
-# ⛔ agnos arm exists because #72 IS ASSIGNED THERE, not because it is missing.
-# agnos has no fcntl; syscall 72 is `SYS_SHM_WRITE(id, user_src, size)`. The
-# Linux body's `syscall(72, read_fd, 4, flags | 2048)` would therefore be a
-# shared-memory write with `read_fd` as the segment id and the flags word as a
-# length — a silent memory write from a call whose stated job is to set a flag.
-# An undefined function is a loud failure; this would have been a quiet one.
-# Answer -1: `_lsp_initialize` treats a set-nonblock failure as non-fatal.
+# Wait up to `wait_ms` milliseconds for the child to end, and reap it. Returns 1
+# when it is gone, 0 when it still runs. (A process that ignores SIGCHLD has its
+# children reaped by the kernel; waitpid then answers -ECHILD, which is gone too.)
 #ifdef CYRIUS_TARGET_AGNOS
-fn lsp_proc_set_nonblock(proc) {
-    return 0 - 1;
+fn _lsp_proc_gone(pid, wait_ms) {
+    sys_waitpid(pid);
+    return 1;
 }
 #endif
 #ifndef CYRIUS_TARGET_AGNOS
+fn _lsp_proc_gone(pid, wait_ms) {
+    var until = _lsp_now_ms() + wait_ms;
+    var status_buf[8];
+    var nap[16];                    # struct timespec: 1 ms
+    store64(&nap, 0);
+    store64(&nap + 8, 1000000);
+    while (sys_waitpid(pid, &status_buf, WNOHANG) == 0) {
+        if (_lsp_ms_left(until) == 0) { return 0; }
+        sys_nanosleep(&nap, 0);
+    }
+    return 1;
+}
+#endif
+
+# After SIGKILL the kernel ends the process as soon as it runs again. This is how
+# long, at most, the client waits to reap it.
+const _LSP_KILL_WAIT_MS = 1000;
+
+# Close the pipes and end the child, in a limited time. It has `own_ms`
+# milliseconds to end by itself: its input is at an end now. Then it is sent
+# SIGTERM and has `term_ms` more, and then SIGKILL, which it cannot ignore. The
+# handle is closed afterwards, as by lsp_proc_close.
+fn _lsp_proc_end(proc, own_ms, term_ms) {
+    var pid = load64(proc);
+    sys_close(load64(proc + 8));
+    sys_close(load64(proc + 16));
+    store64(proc, 0 - 1);
+    if (_lsp_proc_gone(pid, own_ms) == 1) { return 0; }
+    sys_kill(pid, SIGTERM);
+    if (_lsp_proc_gone(pid, term_ms) == 1) { return 0; }
+    sys_kill(pid, SIGKILL);
+    _lsp_proc_gone(pid, _LSP_KILL_WAIT_MS);
+    return 0;
+}
+
+# Set O_NONBLOCK on the read pipe (parent reads child stdout).
+# Called by lsp_client.cyr before the initialize handshake so reads
+# return -EAGAIN instead of blocking. The write fd stays blocking
+# (we always intend to send our entire message; partial-write
+# handling lives in `_lsp_send_all` already).
+#
+# Returns 0 on success, -1 on fcntl failure (agnos has no fcntl:
+# the stdlib answers -ENOSYS there).
 fn lsp_proc_set_nonblock(proc) {
     if (proc == 0) { return 0 - 1; }
     var pid = load64(proc);
     if (pid < 0) { return 0 - 1; }
-    var read_fd = load64(proc + 8);
-    var flags = syscall(72, read_fd, 3, 0);   # F_GETFL
-    if (flags < 0) { return 0 - 1; }
-    var rc = syscall(72, read_fd, 4, flags | 2048);   # F_SETFL | O_NONBLOCK
-    if (rc < 0) { return 0 - 1; }
+    if (fd_set_nonblocking(load64(proc + 8)) < 0) { return 0 - 1; }
     return 0;
 }
-#endif
+
+# Wait until the child has written something or closed its stdout, for at most
+# `timeout_ms` milliseconds. Returns the stdlib's `fd_wait_ready` answer: 1
+# there is something to read (an end of file included), 0 the time ran out,
+# negative an error.
+fn _lsp_proc_wait(proc, timeout_ms) {
+    return fd_wait_ready(load64(proc + 8), 0, timeout_ms);
+}
+
+# The other direction: 1 when the pipe to the child takes a write, or when nobody
+# reads it any more (the write then says so), 0 when the time ran out.
+fn _lsp_proc_wait_writable(proc, timeout_ms) {
+    return fd_wait_ready(load64(proc + 16), 1, timeout_ms);
+}
 
 # Non-blocking read variant. Like lsp_proc_recv but returns:
 #   > 0  bytes read

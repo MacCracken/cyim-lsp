@@ -43,7 +43,9 @@
 var _lsp_diags_table = 0;
 
 fn lsp_diags_init() {
+    var held = _lsp_keep_begin();
     if (_lsp_diags_table == 0) { _lsp_diags_table = vec_new(); }
+    _lsp_keep_end(held);
     return 0;
 }
 
@@ -472,7 +474,17 @@ fn _lsp_diags_extract_one(body, blen, obj_start, obj_end, entry) {
 # Returns 1 if the frame was a publishDiagnostics and we updated
 # state; 0 otherwise (other notification kinds get ignored at
 # v0.5.0).
+#
+# The entry, its tuples and the message strings outlive this call, so they come
+# from the default heap even when the consumer has an allocator scope open.
 fn lsp_diags_handle_frame(body, body_len) {
+    var held = _lsp_keep_begin();
+    var handled = _lsp_diags_store_frame(body, body_len);
+    _lsp_keep_end(held);
+    return handled;
+}
+
+fn _lsp_diags_store_frame(body, body_len) {
     var method_marker = "\"method\":\"textDocument/publishDiagnostics\"";
     if (_lsp_diags_find(body, body_len, 0, method_marker) < 0) {
         return 0;

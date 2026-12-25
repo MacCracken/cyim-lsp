@@ -70,8 +70,8 @@ rather than a security report — those decisions belong in
 - Diagnostic text passed to cyim's status line — control bytes
   must not break terminal rendering (cyim handles ESC sequence
   rejection at its render layer; cyim-lsp shouldn't bypass it)
-- Path / URI handling (`_lsp_path_to_uri`,
-  `_lsp_pos_extract_uri`) — traversal, encoding, NUL injection
+- Path / URI handling (`lsp_path_to_uri`, `lsp_uri_decode`,
+  `lsp_pos_extract_uri`) — traversal, encoding, NUL injection
 - Any deviation from the threat model above
 
 ## What's out of scope (for security reports — file as feature
@@ -100,8 +100,9 @@ processing untrusted bytes. The walker only extracts the
 specific fields the LSP protocol needs (`id`, `method`,
 `params.uri`, `params.range`, `params.diagnostics[].{message,
 severity, range}`) and rejects anything that doesn't fit the
-expected shape. See [ADR 0001](docs/adr/0001-api-freeze.md)
-§ "JSON walker invariants" for the formal contract.
+expected shape. The walker and its rules are in
+[`src/lsp_diags.cyr`](src/lsp_diags.cyr) and
+[`src/lsp_position.cyr`](src/lsp_position.cyr).
 
 If you find a sequence of bytes that defeats the walker's
 brace-depth or string-state tracking — even if the impact looks

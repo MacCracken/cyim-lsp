@@ -4,7 +4,7 @@
 #   - Spawns cyrius-lsp (or any LSP server cmd) and runs the
 #     `initialize` handshake
 #   - Owns the per-process state: proc handle (pid + pipe fds),
-#     last received frame, attached/detached flag
+#     the bytes received and not yet handed on
 #   - Issues `shutdown` + `exit` cleanly when stopping
 #
 # Protocol shape (LSP §3.7 LifeCycle):
@@ -17,8 +17,8 @@
 #   7. Client → Server: `exit` notification
 #   8. Server exits
 #
-# v0.3.0 implements 1, 2, 3, 5, 6, 7, 8. Step 4 (real document
-# sync via post_save / post_change hooks) lands in v0.4.0 / M3.
+# This file does all of it except the document traffic of step 4, whose
+# messages lsp_documents.cyr builds.
 #
 # Public surface (frozen for v0.3.x):
 #   lsp_client_running()                  -> pid (>0 if attached, 0 otherwise)
@@ -100,53 +100,110 @@ fn lsp_client_describe() {
     return &_lsp_describe_buf;
 }
 
-# Read one framed JSON-RPC message from the server. Allocates a
-# heap buffer, accumulates bytes via lsp_proc_recv, calls
-# jsonrpc_parse_frame after each read until a complete frame is
-# present (or error / EOF).
+# === Receiving ===
 #
-# Writes body offset + length to *off_out / *len_out.
-# Returns the buffer pointer on success, 0 on error (alloc fail,
-# malformed frame, EOF mid-frame, oversized frame).
+# What the server writes does not come in whole frames: cyrius-lsp writes the
+# header and the body apart, so a read can end anywhere inside a frame, and one
+# read can hold several frames. The bytes that are not yet a whole frame stay in
+# this buffer until the rest arrives. Until 1.5.6 every drain started with an
+# empty 16 KB buffer: the start of a split frame was thrown away with it, and a
+# frame of more than 16 KB (the references of a common function) never
+# completed.
 #
-# v0.3.0 uses an 8 KB buffer — handles initialize + shutdown
-# responses (typically <2 KB). v0.4.0+ may need to grow for
-# publishDiagnostics on large files; that's a wrap-and-grow
-# refinement.
-fn _lsp_recv_frame(off_out, len_out) {
-    if (_lsp_proc == 0) { return 0; }
-    var cap = 8192;
+# [_lsp_rx_start, _lsp_rx_start + _lsp_rx_len) are the bytes still to be handed
+# on. The buffer doubles as a frame needs it and is reused from then on.
+
+var _lsp_rx_buf   = 0;
+var _lsp_rx_cap   = 0;
+var _lsp_rx_start = 0;
+var _lsp_rx_len   = 0;
+var _lsp_rx_depth = 0;    # frame handlers running right now
+var _lsp_rx_eof   = 0;    # 1 once the server has closed its end
+
+# jsonrpc_parse_frame refuses a body over 16 MB, so twice that is always enough.
+const _LSP_RX_MAX = 33554432;
+
+# Make room for another read behind the bytes that are kept. Returns 0, or -1
+# when the buffer may not or cannot grow. While a handler runs, the frame it was
+# given is still in the buffer: nothing is moved then, and a bigger buffer
+# leaves the old one as it is.
+fn _lsp_rx_room() {
+    if (_lsp_rx_start > 0) {
+        if (_lsp_rx_depth == 0) {
+            memmove(_lsp_rx_buf, _lsp_rx_buf + _lsp_rx_start, _lsp_rx_len);
+            _lsp_rx_start = 0;
+        }
+    }
+    if (_lsp_rx_start + _lsp_rx_len < _lsp_rx_cap) { return 0; }
+    var cap = _lsp_rx_cap * 2;
+    if (cap == 0) { cap = 16384; }
+    if (cap > _LSP_RX_MAX) { return 0 - 1; }
+    var held = _lsp_keep_begin();
     var buf = alloc(cap);
-    if (buf == 0) { return 0; }
-    var total = 0;
+    _lsp_keep_end(held);
+    if (buf == 0) { return 0 - 1; }
+    memcpy(buf, _lsp_rx_buf + _lsp_rx_start, _lsp_rx_len);
+    _lsp_rx_buf   = buf;
+    _lsp_rx_cap   = cap;
+    _lsp_rx_start = 0;
+    return 0;
+}
+
+# 1 when the bytes in the buffer can be the start of a frame: they agree with the
+# header as far as they go.
+fn _lsp_rx_at_header() {
+    var header = "Content-Length: ";
+    var bytes = _lsp_rx_buf + _lsp_rx_start;
+    var n = _lsp_rx_len;
+    if (n > 16) { n = 16; }
+    var i = 0;
+    while (i < n) {
+        if (load8(bytes + i) != load8(header + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Hand every whole frame in the buffer to `handler_fp(body_ptr, body_len)`.
+# Returns how many there were. A frame leaves the buffer before its handler
+# runs, so a handler that drains again goes on with the next one.
+#
+# What is no frame, a line that the server printed to its stdout for example, is
+# skipped byte by byte, up to where a frame can start. jsonrpc_parse_frame calls
+# anything below 16 bytes incomplete without looking at it, so the look at the
+# header comes first: a short line would stay in the buffer otherwise and spoil
+# the frame that is put behind it.
+fn _lsp_rx_dispatch(handler_fp) {
+    var dispatched = 0;
     var go = 1;
     while (go == 1) {
-        if (total >= cap) {
-            # Frame larger than v0.3.0 buffer cap.
-            return 0;
-        }
-        var n = lsp_proc_recv(_lsp_proc, buf + total, cap - total);
-        if (n <= 0) {
-            # 0 = EOF mid-frame, < 0 = error.
-            return 0;
-        }
-        total = total + n;
         var off_slot[8];
         store64(&off_slot, 0);
         var len_slot[8];
         store64(&len_slot, 0);
-        var rc = jsonrpc_parse_frame(buf, total, &off_slot, &len_slot);
+        var frame = _lsp_rx_buf + _lsp_rx_start;
+        var rc = 0 - 1;
+        if (_lsp_rx_at_header() == 1) {
+            rc = jsonrpc_parse_frame(frame, _lsp_rx_len, &off_slot, &len_slot);
+        }
         if (rc == 1) {
-            store64(off_out, load64(&off_slot));
-            store64(len_out, load64(&len_slot));
-            return buf;
+            var body = frame + load64(&off_slot);
+            var body_len = load64(&len_slot);
+            var frame_len = load64(&off_slot) + body_len;
+            _lsp_rx_start = _lsp_rx_start + frame_len;
+            _lsp_rx_len   = _lsp_rx_len - frame_len;
+            _lsp_rx_depth = _lsp_rx_depth + 1;
+            fncall2(handler_fp, body, body_len);
+            _lsp_rx_depth = _lsp_rx_depth - 1;
+            dispatched = dispatched + 1;
         }
+        if (rc == 0) { go = 0; }            # the rest is still to come
         if (rc == 0 - 1) {
-            return 0;
+            _lsp_rx_start = _lsp_rx_start + 1;
+            _lsp_rx_len   = _lsp_rx_len - 1;
         }
-        # rc == 0: incomplete; loop and read more.
     }
-    return 0;
+    return dispatched;
 }
 
 # Send `msg` (a framed JSON-RPC cstring) to the server, writing
@@ -168,11 +225,40 @@ fn _lsp_send_all(msg) {
     return 0;
 }
 
-# Send the LSP `initialize` request and wait for the response.
-# Discards capabilities for v0.3.0 (just verifies the response
-# parses cleanly). v0.4.0+ stores capabilities for feature
-# negotiation (e.g. did we get definitionProvider?).
+# Send `msg` once the pipe takes it, but do not wait for that beyond `until`. A
+# server that has stopped reading leaves the pipe full, and a plain write would
+# then wait for as long as it does not read. Returns 0, or -1 with nothing written.
+#
+# On Linux a pipe that takes a write takes 4096 bytes at once, and what is sent
+# through here is shorter than that, unless a request names a path of nearly 4096
+# bytes itself. A document goes through `_lsp_send_all`.
+#
+# The loop is there for a consumer that handles a signal: that ends the wait
+# before its time.
+fn _lsp_send_by(msg, until) {
+    if (_lsp_proc == 0) { return 0 - 1; }
+    while (_lsp_proc_wait_writable(_lsp_proc, _lsp_ms_left(until)) != 1) {
+        if (_lsp_ms_left(until) == 0) { return 0 - 1; }
+    }
+    return _lsp_send_all(msg);
+}
+
+# Limits in milliseconds: for the whole `initialize` handshake; and when a server
+# is stopped, for the `shutdown` handshake, for the server to exit after it, and
+# for it to exit after a SIGTERM, each. (Variables, so that a test can shorten
+# them.)
+var _lsp_init_wait_ms = 10000;
+var _lsp_stop_wait_ms = 1000;
+
+# Send the LSP `initialize` request and wait for the response, then
+# send `initialized`. The capabilities in the response are not looked
+# at. Returns 0, or -1 when no response came.
 fn _lsp_initialize() {
+    # Every read is non-blocking: the drain that a consumer calls once per
+    # rendered frame has to return at once when nothing has arrived, and the
+    # waits in here are bounded.
+    if (lsp_proc_set_nonblock(_lsp_proc) != 0) { return 0 - 1; }
+    var until = _lsp_now_ms() + _lsp_init_wait_ms;
     var id = jsonrpc_next_id();
     # Minimal initialize params per LSP §3.7.1. processId=null is
     # accepted by cyrius-lsp; rootUri=null too. capabilities={}
@@ -180,126 +266,78 @@ fn _lsp_initialize() {
     var params = "{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}";
     var msg = jsonrpc_build_request(id, "initialize", params);
     if (msg == 0) { return 0 - 1; }
-    if (_lsp_send_all(msg) != 0) { return 0 - 1; }
-    # Read response. v0.3.0 just verifies a frame arrives — no
-    # capability inspection.
-    var off_slot[8];
-    store64(&off_slot, 0);
     var len_slot[8];
     store64(&len_slot, 0);
-    var resp = _lsp_recv_frame(&off_slot, &len_slot);
-    if (resp == 0) { return 0 - 1; }
+    if (_lsp_request_sync(msg, id, &len_slot, _lsp_ms_left(until)) == 0) {
+        return 0 - 1;
+    }
     # Send `initialized` notification — LSP requires this to
     # signal "ready to send didOpen" etc. Empty params per spec.
     var notif = jsonrpc_build_notification("initialized", "{}");
     if (notif == 0) { return 0 - 1; }
-    if (_lsp_send_all(notif) != 0) { return 0 - 1; }
-    # v0.5.0: switch the read fd to non-blocking so the periodic
-    # frame drain (called from cyim's diagnostic_provider hook
-    # per render frame) can return immediately when no server-
-    # pushed notifications are waiting. The handshake above used
-    # blocking reads — once the protocol is established and the
-    # only inbound traffic is async notifications (publishDiagnostics
-    # etc.), non-blocking is the right mode.
-    lsp_proc_set_nonblock(_lsp_proc);
-    return 0;
+    return _lsp_send_by(notif, until);
 }
 
-# Drain available frames from the server. Reads bytes non-blocking,
-# accumulates into a buffer, parses complete frames as they arrive,
-# and dispatches each to `handler_fp(body_ptr, body_len)`. Stops
-# when the read fd has no more bytes available right now (EAGAIN).
+# One read from the server into the buffer. Returns the number of bytes, 0 when
+# the server has closed its end, -2 when nothing has arrived and -1 when the read
+# failed or the buffer cannot take more; it is emptied then.
+fn _lsp_rx_read() {
+    if (_lsp_rx_room() != 0) {
+        _lsp_rx_len = 0;
+        return 0 - 1;
+    }
+    var used = _lsp_rx_start + _lsp_rx_len;
+    var n = lsp_proc_recv_nb(_lsp_proc, _lsp_rx_buf + used, _lsp_rx_cap - used);
+    if (n > 0) { _lsp_rx_len = _lsp_rx_len + n; }
+    if (n == 0) { _lsp_rx_eof = 1; }
+    return n;
+}
+
+# Drain available frames from the server: read what has arrived,
+# without waiting, and dispatch each complete frame to
+# `handler_fp(body_ptr, body_len)`. Stops when the read fd has no
+# more bytes available right now (EAGAIN) or the server has closed
+# its end. The start of a frame that is not complete yet is kept for
+# the next call.
 #
 # Returns the number of frames successfully dispatched. -1 on
 # unrecoverable error (alloc / read).
-#
-# Buffer management: 16 KB scratch per call. Frames larger than
-# that get rejected by jsonrpc_parse_frame's incomplete-buffer
-# branch — same cap as the v0.3.0 _lsp_recv_frame; v0.5.x can
-# grow if real-world diagnostics push past it.
 fn _lsp_drain_frames(handler_fp) {
     if (_lsp_proc == 0) { return 0; }
-    var cap = 16384;
-    var buf = alloc(cap);
-    if (buf == 0) { return 0 - 1; }
-    var total = 0;
     var dispatched = 0;
-    var go = 1;
-    while (go == 1) {
-        if (total >= cap) { go = 0; }
-        if (go == 1) {
-            var n = lsp_proc_recv_nb(_lsp_proc, buf + total, cap - total);
-            if (n == 0 - 2) {
-                # EAGAIN: no more data right now. Try parsing
-                # what we have, then exit.
-                go = 0;
-            }
-            if (n == 0) {
-                # EOF: server exited; bail.
-                return dispatched;
-            }
-            if (n < 0) {
-                if (n != 0 - 2) { return 0 - 1; }
-            }
-            if (n > 0) { total = total + n; }
-        }
-        # Parse + dispatch every complete frame in [0, total).
-        var parse_more = 1;
-        while (parse_more == 1) {
-            var off_slot[8];
-            store64(&off_slot, 0);
-            var len_slot[8];
-            store64(&len_slot, 0);
-            var rc = jsonrpc_parse_frame(buf, total, &off_slot, &len_slot);
-            if (rc == 1) {
-                var body_off = load64(&off_slot);
-                var body_len = load64(&len_slot);
-                fncall2(handler_fp, buf + body_off, body_len);
-                dispatched = dispatched + 1;
-                # Shift remaining bytes left; we may have started
-                # the next frame's header.
-                var remaining = total - (body_off + body_len);
-                if (remaining > 0) {
-                    var i = 0;
-                    while (i < remaining) {
-                        store8(buf + i, load8(buf + body_off + body_len + i));
-                        i = i + 1;
-                    }
-                }
-                total = remaining;
-            }
-            if (rc != 1) { parse_more = 0; }
-            if (rc == 0 - 1) {
-                # Malformed: drop the buffer to recover. Future
-                # bytes start fresh.
-                total = 0;
-            }
-        }
+    var n = 1;
+    while (n > 0) {
+        dispatched = dispatched + _lsp_rx_dispatch(handler_fp);
+        n = _lsp_rx_read();
     }
+    if (n == 0 - 1) { return 0 - 1; }
     return dispatched;
 }
 
 # === v0.6.0: synchronous request/response helper ===
 #
-# `_lsp_request_sync` sends a JSON-RPC request and polls the drain
-# until a response arrives with the matching id, or until
-# `max_iters` polling cycles elapse (rough timeout — each cycle
-# does one non-blocking read attempt + tight loop).
+# `_lsp_request_sync` sends a JSON-RPC request and reads until a
+# response arrives with the matching id, or until `max_ms`
+# milliseconds have passed. The limit is one of time: it covers the
+# wait for a full pipe before the request is written, and a server
+# that keeps sending other messages neither shortens nor extends it.
+# A server that closes its end stops the wait at once.
 #
 # Used by navigation (textDocument/definition, references) where
 # the user presses a key / runs an ex-command and expects a
-# result without returning to the editor's render loop. LSP
-# responses to definition queries from cyrius-lsp typically
-# arrive within a few ms; max_iters of 1000 (with a tight inner
-# loop) gives ample headroom without freezing cyim if the server
-# is slow / dead.
+# result without returning to the editor's render loop, and by the
+# initialize and shutdown handshakes.
 #
-# Notification handlers (publishDiagnostics) registered with
-# `_lsp_drain_frames` still fire during the wait — non-response
-# frames just go through the normal handler chain.
+# Until 1.5.6 it looked at the pipe a number of times without waiting:
+# 5000 looks were over in a few milliseconds, and a server that was
+# busy compiling, or had a long list of references to put together,
+# was given up on before it answered.
 #
-# Returns the body buffer + sets *body_off_out / *body_len_out
-# on success. 0 on timeout / error.
+# Diagnostics that arrive during the wait are stored as always; see
+# `_lsp_response_handler`.
+#
+# Returns the body + sets *body_len_out on success. 0 on
+# timeout / error.
 
 # State for matching incoming responses to the in-flight request.
 var _lsp_pending_id     = 0;
@@ -307,7 +345,7 @@ var _lsp_pending_body   = 0;
 var _lsp_pending_off    = 0;
 var _lsp_pending_len    = 0;
 
-# Frame handler invoked by drain when waiting for a response. If
+# Frame handler for the frames that arrive during that wait. If
 # the frame's `"id":N` matches the pending request id, capture
 # the body for the caller and clear the pending slot. Other
 # frames (notifications) get dispatched to lsp_diags_handle_frame
@@ -353,11 +391,12 @@ fn _lsp_response_handler(body, body_len) {
 }
 
 # Send `request_msg` (a framed JSON-RPC cstring built by
-# jsonrpc_build_request) and poll until the response with
-# `expected_id` arrives or `max_iters` polling cycles elapse.
+# jsonrpc_build_request) and wait until the response with
+# `expected_id` arrives, `max_ms` milliseconds have passed or the
+# server has closed its end.
 # Returns response body cstring (heap-owned, length in *len_out)
 # or 0 on timeout / error.
-fn _lsp_request_sync(request_msg, expected_id, body_len_out, max_iters) {
+fn _lsp_request_sync(request_msg, expected_id, body_len_out, max_ms) {
     if (_lsp_proc == 0) { return 0; }
     if (_lsp_pending_id != 0) {
         # Already waiting on a different request — concurrent
@@ -367,54 +406,72 @@ fn _lsp_request_sync(request_msg, expected_id, body_len_out, max_iters) {
     _lsp_pending_id   = expected_id;
     _lsp_pending_body = 0;
     _lsp_pending_len  = 0;
-    if (_lsp_send_all(request_msg) != 0) {
+    var until = _lsp_now_ms() + max_ms;
+    if (_lsp_send_by(request_msg, until) != 0) {
         _lsp_pending_id = 0;
         return 0;
     }
-    var iter = 0;
     var go = 1;
     while (go == 1) {
-        if (iter >= max_iters) { go = 0; }
-        if (go == 1) {
-            _lsp_drain_frames(&_lsp_response_handler);
-            if (_lsp_pending_body != 0) {
-                # Response arrived (handler captured it).
-                store64(body_len_out, _lsp_pending_len);
-                var b = _lsp_pending_body;
-                _lsp_pending_body = 0;
-                _lsp_pending_len  = 0;
-                return b;
-            }
-            iter = iter + 1;
+        # One read at a time: a server that never stops writing would keep a
+        # whole drain, and with it this wait, going for ever.
+        var n = _lsp_rx_read();
+        _lsp_rx_dispatch(&_lsp_response_handler);
+        if (_lsp_pending_body != 0) {
+            # Response arrived (handler captured it).
+            store64(body_len_out, _lsp_pending_len);
+            var b = _lsp_pending_body;
+            _lsp_pending_body = 0;
+            _lsp_pending_len  = 0;
+            return b;
         }
+        var left = _lsp_ms_left(until);
+        if (left == 0) { go = 0; }
+        if (_lsp_rx_eof == 1) { go = 0; }
+        if (n == 0 - 1) { go = 0; }         # the pipe cannot be read
+        if (go == 1) { _lsp_proc_wait(_lsp_proc, left); }
     }
-    # Timeout: clear pending so future calls can retry.
+    # No answer: clear pending so future calls can retry.
     _lsp_pending_id = 0;
     return 0;
 }
 
 # Send `shutdown` request, await response, then send `exit`
 # notification. After this the server should exit on its own;
-# lsp_proc_close still calls sys_waitpid to reap.
+# `_lsp_detach` sees to it that it does. Returns 0 when the server
+# answered, -1 when it did not.
 fn _lsp_shutdown_handshake() {
+    var until = _lsp_now_ms() + _lsp_stop_wait_ms;
     var id = jsonrpc_next_id();
     var msg = jsonrpc_build_request(id, "shutdown", "null");
     if (msg == 0) { return 0 - 1; }
-    if (_lsp_send_all(msg) != 0) { return 0 - 1; }
-    var off_slot[8];
-    store64(&off_slot, 0);
     var len_slot[8];
     store64(&len_slot, 0);
-    var resp = _lsp_recv_frame(&off_slot, &len_slot);
-    if (resp == 0) {
-        # Server may have crashed mid-shutdown; not fatal.
+    if (_lsp_request_sync(msg, id, &len_slot, _lsp_ms_left(until)) == 0) {
         return 0 - 1;
     }
     var exit_notif = jsonrpc_build_notification("exit", "null");
     if (exit_notif == 0) { return 0 - 1; }
-    if (_lsp_send_all(exit_notif) != 0) { return 0 - 1; }
+    # cyrius-lsp exits as soon as it has answered `shutdown`, so there may be
+    # nobody left to read this. That is no failure.
+    _lsp_send_by(exit_notif, until);
     return 0;
 }
+
+# End and reap the attached server. `rc` is what its last handshake returned: a
+# server that answered gets the time to exit by itself, one that did not may be
+# stuck and is sent a SIGTERM at once.
+fn _lsp_detach(rc) {
+    var own_ms = 0;
+    if (rc == 0) { own_ms = _lsp_stop_wait_ms; }
+    _lsp_proc_end(_lsp_proc, own_ms, _lsp_stop_wait_ms);
+    _lsp_proc = 0;
+    return 0;
+}
+
+# 1 after `lsp_doc_lazy_start` (lsp_documents.cyr) could not start a server, until
+# one starts.
+var _lsp_lazy_failed = 0;
 
 # Spawn + initialize handshake. Internal entry point — public
 # variants vary the cmd argv shape.
@@ -426,13 +483,16 @@ fn _lsp_client_start_with(cmd, arg1, arg2) {
     var p = lsp_proc_spawn(cmd, arg1, arg2);
     if (p == 0) { return 0 - 1; }
     _lsp_proc = p;
+    # Nothing of an earlier server's output belongs to this one.
+    _lsp_rx_len = 0;
+    _lsp_rx_eof = 0;
     var rc = _lsp_initialize();
     if (rc != 0) {
         # Handshake failed; clean up.
-        lsp_proc_close(_lsp_proc);
-        _lsp_proc = 0;
+        _lsp_detach(rc);
         return 0 - 1;
     }
+    _lsp_lazy_failed = 0;
     return 0;
 }
 
@@ -453,11 +513,9 @@ fn lsp_client_start_default() {
 
 # Run shutdown handshake then close + reap. Idempotent — safe to
 # call when no server is attached. Returns 0 in both cases (the
-# handshake-failure path still closes pipes + reaps).
+# handshake-failure path still closes pipes + reaps). A server that
+# does not cooperate is ended: with SIGTERM, then with SIGKILL.
 fn lsp_client_stop() {
     if (_lsp_proc == 0) { return 0; }
-    _lsp_shutdown_handshake();
-    lsp_proc_close(_lsp_proc);
-    _lsp_proc = 0;
-    return 0;
+    return _lsp_detach(_lsp_shutdown_handshake());
 }

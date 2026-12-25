@@ -19,4 +19,4 @@ Decisions about cyim-lsp — what we chose, the context, and the consequences we
 
 ## Index
 
-_No ADRs yet. Add the first as `0001-kebab-case-title.md`._
+- [0001 — Public API freeze at v1.0.0](0001-api-freeze.md)

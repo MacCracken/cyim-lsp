@@ -59,7 +59,7 @@ fn fuzz_iter(buf, max_len) {
     if (rc != 1) {
         if (rc != 0) {
             if (rc != 0 - 1) {
-                syscall(1, 2, "FAIL: rc not in {1,0,-1}\n", 25);
+                syscall(SYS_WRITE, 2, "FAIL: rc not in {1,0,-1}\n", 25);
                 return 1;
             }
         }
@@ -69,15 +69,15 @@ fn fuzz_iter(buf, max_len) {
         var bo = load64(&off_slot);
         var bl = load64(&len_slot);
         if (bo < 0) {
-            syscall(1, 2, "FAIL: negative body_off\n", 24);
+            syscall(SYS_WRITE, 2, "FAIL: negative body_off\n", 24);
             return 1;
         }
         if (bl < 0) {
-            syscall(1, 2, "FAIL: negative body_len\n", 24);
+            syscall(SYS_WRITE, 2, "FAIL: negative body_len\n", 24);
             return 1;
         }
         if (bo + bl > len) {
-            syscall(1, 2, "FAIL: body span exceeds buffer\n", 31);
+            syscall(SYS_WRITE, 2, "FAIL: body span exceeds buffer\n", 31);
             return 1;
         }
     }
@@ -94,14 +94,14 @@ fn main() {
     while (i < iters) {
         var bad = fuzz_iter(buf, max_len);
         if (bad == 1) {
-            syscall(1, 2, "fuzz/jsonrpc: FAIL\n", 19);
+            syscall(SYS_WRITE, 2, "fuzz/jsonrpc: FAIL\n", 19);
             return 1;
         }
         i = i + 1;
     }
-    syscall(1, 1, "fuzz/jsonrpc: ok (5000 random buffers, all invariants held)\n", 60);
+    syscall(SYS_WRITE, 1, "fuzz/jsonrpc: ok (5000 random buffers, all invariants held)\n", 60);
     return 0;
 }
 
 var r = main();
-syscall(60, r);
+syscall(SYS_EXIT, r);

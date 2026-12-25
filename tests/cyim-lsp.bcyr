@@ -1,13 +1,97 @@
-# cyim-lsp benchmarks
-# Stdlib auto-included via cyrius.cyml
+# cyim-lsp benchmarks (`cyrius bench`)
+#
+# Through 1.5.5 this file called a `bench()` that no stdlib release had, so it
+# never built.
 
-fn bench_noop() { return 0; }
+include "lib/bench.cyr"
+include "src/jsonrpc.cyr"
+include "src/subprocess.cyr"
+include "src/lsp_diags.cyr"
+include "src/lsp_client.cyr"
+include "src/lsp_state.cyr"
+include "src/lsp_position.cyr"
+include "src/lsp_documents.cyr"
 
-fn main() {
-    alloc_init();
-    bench("noop", &bench_noop, 1000000);
+var _frame = 0;
+var _frame_len = 0;
+var _body = 0;
+var _body_len = 0;
+var _text = 0;
+var _text_len = 0;
+var _off[1];
+var _len[1];
+
+# A publishDiagnostics notification with ten diagnostics, framed.
+fn _build_frame() {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"uri\":\"file:///tmp/bench.cyr\",\"diagnostics\":[");
+    var i = 0;
+    while (i < 10) {
+        if (i > 0) { str_builder_add_cstr(sb, ","); }
+        str_builder_add_cstr(sb, "{\"range\":{\"start\":{\"line\":");
+        str_builder_add_int(sb, i * 7);
+        str_builder_add_cstr(sb, ",\"character\":0},\"end\":{\"line\":1,\"character\":9}},");
+        str_builder_add_cstr(sb, "\"severity\":2,\"source\":\"cyrius\",\"message\":\"undefined function 'nosuch'\"}");
+        i = i + 1;
+    }
+    str_builder_add_cstr(sb, "]}");
+    var params = str_cstr(str_builder_build(sb));
+    _frame = jsonrpc_build_notification("textDocument/publishDiagnostics", params);
+    _frame_len = strlen(_frame);
+    jsonrpc_parse_frame(_frame, _frame_len, &_off, &_len);
+    _body = _frame + load64(&_off);
+    _body_len = load64(&_len);
     return 0;
 }
 
-var r = main();
-syscall(60, r);
+fn bench_parse_frame() {
+    return jsonrpc_parse_frame(_frame, _frame_len, &_off, &_len);
+}
+
+fn bench_handle_frame() {
+    return lsp_diags_handle_frame(_body, _body_len);
+}
+
+fn bench_escape() {
+    return lsp_content_to_json_string(_text, _text_len);
+}
+
+# One frame to `/bin/cat` and back through the drain.
+fn bench_round_trip() {
+    _lsp_send_all(_frame);
+    var got = 0;
+    while (got == 0) { got = _lsp_drain_frames(&lsp_diags_handle_frame); }
+    return got;
+}
+
+fn _run(name, fp, n) {
+    var b = bench_new(name);
+    bench_run(b, fp, n);
+    bench_report(b);
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    _build_frame();
+    _text_len = 10000;
+    _text = alloc(_text_len);
+    memset(_text, 97, _text_len);
+    _run("parse one frame header", &bench_parse_frame, 1000000);
+    _run("store a frame of ten diagnostics", &bench_handle_frame, 10000);
+    _run("escape 10,000 bytes of text", &bench_escape, 2000);
+    _lsp_proc = lsp_proc_spawn("/bin/cat", 0, 0);
+    if (_lsp_proc != 0) {
+        lsp_proc_set_nonblock(_lsp_proc);
+        _run("frame to cat and back", &bench_round_trip, 2000);
+        lsp_proc_close(_lsp_proc);
+    }
+    return 0;
+}
+
+fn _entry() {
+    var r = main();
+    syscall(SYS_EXIT, r);
+    return 0;
+}
+_entry();
